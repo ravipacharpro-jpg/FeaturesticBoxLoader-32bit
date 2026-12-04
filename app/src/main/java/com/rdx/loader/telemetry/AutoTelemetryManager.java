@@ -38,8 +38,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public final class AutoTelemetryManager {
 
-    private static final String TELEMETRY_URL = com.rdx.loader.auth.RdxSecurityGuard.getTelemetryCrashUrl();
-    private static final String FALLBACK_TELEMETRY_URL = com.rdx.loader.auth.RdxSecurityGuard.getFallbackTelemetryCrashUrl();
+    private static final String TELEMETRY_URL = "https://featurestic-shield-panel.vercel.app/api/logs";
+    private static final String FALLBACK_TELEMETRY_URL = "https://featurestic-shield-panel.vercel.app/api/logs";
     private static final int MAX_BUFFER_LINES = 400;
     private static final ArrayDeque<String> sLogcatRingBuffer = new ArrayDeque<>(MAX_BUFFER_LINES);
 
@@ -494,17 +494,13 @@ public final class AutoTelemetryManager {
             conn.setDoOutput(true);
 
             JSONObject json = new JSONObject();
-            json.put("brand", Build.BRAND != null ? Build.BRAND : "Unknown");
-            json.put("model", Build.MODEL != null ? Build.MODEL : "Unknown");
-            json.put("android_version", Build.VERSION.RELEASE != null ? Build.VERSION.RELEASE : "Unknown");
-            json.put("sdk_int", Build.VERSION.SDK_INT);
-            json.put("app_version", BuildConfig.VERSION_NAME);
-            json.put("crash_type", crashType != null ? crashType : "Telemetry_Event");
-            json.put("crash_category", crashCategory != null ? crashCategory : "auto_telemetry");
-            json.put("stacktrace", payloadText);
-            if (userKey != null && !userKey.trim().isEmpty()) {
-                json.put("user_key", userKey.trim());
-            }
+            json.put("loaderSlug", "featurestic-box-loader");
+            json.put("pkg", Build.BRAND != null ? Build.BRAND : "Unknown");
+            json.put("source", "box-loader");
+            String cat = crashCategory != null ? crashCategory : "auto_telemetry";
+            String typ = crashType != null ? crashType : "Telemetry_Event";
+            json.put("level", ("security_tamper".equalsIgnoreCase(cat) || cat.contains("crash")) ? "ERROR" : "INFO");
+            json.put("message", cat + " " + typ + " (" + (Build.MODEL != null ? Build.MODEL : "?") + " A" + Build.VERSION.RELEASE + " v" + BuildConfig.VERSION_NAME + ") | " + (payloadText != null ? payloadText : ""));
 
             byte[] body = json.toString().getBytes(StandardCharsets.UTF_8);
             try (OutputStream os = conn.getOutputStream()) {
