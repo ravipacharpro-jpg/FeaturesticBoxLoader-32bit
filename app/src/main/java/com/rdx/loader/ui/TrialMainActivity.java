@@ -307,9 +307,27 @@ public class TrialMainActivity extends Activity {
                         String line;
                         while ((line = br.readLine()) != null) sb.append(line);
                     }
+                    org.json.JSONObject j = new org.json.JSONObject(sb.toString());
+                    checkAutoUpdate(j);
                 }
             } catch (Throwable ignored) {}
         }).start();
+    }
+
+    private void checkAutoUpdate(org.json.JSONObject cfg) {
+        try {
+            String remoteVer = cfg.optString("updateVersion", "").trim();
+            String updateUrl = cfg.optString("updateUrl", "").trim();
+            String currentVer = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (!remoteVer.isEmpty() && !remoteVer.equals(currentVer) && updateUrl.startsWith("http")) {
+                runOnUiThread(() -> new android.app.AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle("Update Available (" + remoteVer + ")")
+                        .setMessage("A new version of FeaturesticBoxLoader is ready. Update now to continue.")
+                        .setPositiveButton("Update Now", (d, w) -> openUrl(updateUrl))
+                        .setNegativeButton("Later", null)
+                        .show());
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void toggleCrashFix() {
