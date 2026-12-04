@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -14,6 +15,7 @@ import android.provider.OpenableColumns;
 import android.provider.Settings;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewOutlineProvider;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.ImageView;
@@ -59,116 +61,131 @@ public class TrialMainActivity extends Activity {
         getWindow().setFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS, WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS);
         getWindow().setStatusBarColor(Color.TRANSPARENT);
 
-        buildUi();
+        buildAppleUi();
         fetchShieldSdkConfig();
         refreshObbStatus();
     }
 
-    private void buildUi() {
+    private void buildAppleUi() {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#080B12"));
-        root.setPadding(dp(20), dp(48), dp(20), dp(24));
+        GradientDrawable rootBg = new GradientDrawable(
+                GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[]{Color.parseColor("#0A1220"), Color.parseColor("#000000"), Color.parseColor("#000000")});
+        root.setBackground(rootBg);
+        root.setPadding(dp(20), dp(54), dp(20), dp(28));
 
         ScrollView scroll = new ScrollView(this);
-        LinearLayout.LayoutParams scrollLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        scroll.setLayoutParams(scrollLp);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         LinearLayout topCol = new LinearLayout(this);
         topCol.setOrientation(LinearLayout.VERTICAL);
         topCol.setGravity(Gravity.CENTER_HORIZONTAL);
 
+        // Squircle Apple App Icon
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.app_logo);
-        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(96), dp(96));
-        logoLp.bottomMargin = dp(12);
+        logo.setScaleType(ImageView.ScaleType.CENTER_CROP);
+        logo.setClipToOutline(true);
+        logo.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View view, Outline outline) {
+                outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), dp(24));
+            }
+        });
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(92), dp(92));
+        logoLp.bottomMargin = dp(16);
         logo.setLayoutParams(logoLp);
         topCol.addView(logo);
 
         TextView title = new TextView(this);
         title.setText("FeaturesticBoxLoader");
         title.setTextColor(Color.WHITE);
-        title.setTextSize(22);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setTextSize(26);
+        title.setLetterSpacing(-0.02f);
+        title.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         title.setGravity(Gravity.CENTER);
         topCol.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("FeaturesticBox + Shield | RAM-Only Trial");
-        sub.setTextColor(Color.parseColor("#38BDF8"));
+        sub.setText("FeaturesticBox + Shield  |  RAM-Only Trial");
+        sub.setTextColor(Color.parseColor("#8E8E93"));
         sub.setTextSize(13);
         sub.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         subLp.topMargin = dp(4);
-        subLp.bottomMargin = dp(16);
+        subLp.bottomMargin = dp(20);
         sub.setLayoutParams(subLp);
         topCol.addView(sub);
 
-        // Telegram Row
+        // Apple Pill Links
         LinearLayout tgRow = new LinearLayout(this);
         tgRow.setOrientation(LinearLayout.HORIZONTAL);
         tgRow.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams tgLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        tgLp.bottomMargin = dp(18);
+        tgLp.bottomMargin = dp(22);
         tgRow.setLayoutParams(tgLp);
 
-        tgRow.addView(makeChip("Telegram Channel", "#0EA5E9", () -> openUrl("https://t.me/FeaturesticLeaks")));
+        tgRow.addView(makeApplePill("Channel", "#1C2E4A", "#38BDF8", () -> openUrl("https://t.me/FeaturesticLeaks")));
         View spacer = new View(this);
-        spacer.setLayoutParams(new LinearLayout.LayoutParams(dp(10), 1));
+        spacer.setLayoutParams(new LinearLayout.LayoutParams(dp(12), 1));
         tgRow.addView(spacer);
-        tgRow.addView(makeChip("Owner Support", "#6366F1", () -> openUrl("https://t.me/FeaturesticOwner")));
+        tgRow.addView(makeApplePill("Owner", "#1C1C1E", "#E5E5EA", () -> openUrl("https://t.me/FeaturesticOwner")));
         topCol.addView(tgRow);
 
-        // Status Card
-        LinearLayout statusCard = makeCard();
-        tvSdkStatus = makeStatusRow("SDK Shield: Connecting...");
-        tvObbStatus = makeStatusRow("OBB: Checking...");
-        tvSoStatus = makeStatusRow("Plugin .so: Not uploaded yet");
+        // iOS Settings-style Frosted Glass Group Card
+        LinearLayout statusCard = makeGlassCard("#1C1C1E", "#2C2C2E");
+        tvSdkStatus = makeRow("Shield SDK", "Connecting...");
         statusCard.addView(tvSdkStatus);
+        statusCard.addView(makeDivider());
+        tvObbStatus = makeRow("Game OBB", "Checking...");
         statusCard.addView(tvObbStatus);
+        statusCard.addView(makeDivider());
+        tvSoStatus = makeRow("Plugin .so", "Not uploaded");
         statusCard.addView(tvSoStatus);
         topCol.addView(statusCard);
 
         scroll.addView(topCol);
         root.addView(scroll);
 
-        // Bottom Premium Action Card
-        LinearLayout bottomCard = makeCard();
+        // Bottom Apple Frosted Action Dock
+        LinearLayout bottomDock = makeGlassCard("#161618", "#2C2C2E");
         LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        bLp.topMargin = dp(12);
-        bottomCard.setLayoutParams(bLp);
+        bLp.topMargin = dp(14);
+        bottomDock.setLayoutParams(bLp);
 
         progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progressBar.setIndeterminate(true);
         progressBar.setVisibility(View.GONE);
         LinearLayout.LayoutParams pLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(6));
-        pLp.bottomMargin = dp(10);
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(4));
+        pLp.bottomMargin = dp(12);
         progressBar.setLayoutParams(pLp);
-        bottomCard.addView(progressBar);
+        bottomDock.addView(progressBar);
 
-        btnUploadSo = makeButton("UPLOAD YOUR .SO", "#1E293B", "#38BDF8", () -> {
+        btnUploadSo = makeAppleButton("Upload Your .so", "#2C2C2E", "#38BDF8", () -> {
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             pick.addCategory(Intent.CATEGORY_OPENABLE);
             pick.setType("*/*");
             startActivityForResult(pick, REQ_PICK_SO);
         });
         LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(50));
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
         uLp.bottomMargin = dp(10);
         btnUploadSo.setLayoutParams(uLp);
-        bottomCard.addView(btnUploadSo);
+        bottomDock.addView(btnUploadSo);
 
-        btnStartGame = makeButton("START GAME (AUTO OBB)", "#0EA5E9", "#FFFFFF", this::onStartGameClicked);
+        btnStartGame = makeAppleButton("Start Game", "#0A84FF", "#FFFFFF", this::onStartGameClicked);
         btnStartGame.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(54)));
-        bottomCard.addView(btnStartGame);
+        bottomDock.addView(btnStartGame);
 
-        root.addView(bottomCard);
+        root.addView(bottomDock);
         setContentView(root);
     }
 
@@ -186,17 +203,17 @@ public class TrialMainActivity extends Activity {
                     }
                     JSONObject j = new JSONObject(sb.toString());
                     String sdkKey = j.optString("sdkKey", "").trim();
-                    runOnUiThread(() -> tvSdkStatus.setText("SDK Shield: Ready (" + (sdkKey.isEmpty() ? "Active" : sdkKey) + ")"));
+                    runOnUiThread(() -> tvSdkStatus.setText("Shield SDK:  " + (sdkKey.isEmpty() ? "Active" : sdkKey)));
                     return;
                 }
             } catch (Throwable ignored) {}
-            runOnUiThread(() -> tvSdkStatus.setText("SDK Shield: Active (Offline Fallback)"));
+            runOnUiThread(() -> tvSdkStatus.setText("Shield SDK:  Active"));
         }).start();
     }
 
     private void refreshObbStatus() {
         boolean hasPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager();
-        tvObbStatus.setText(hasPerm ? "OBB: Auto-Copy Ready" : "OBB: Storage Permission Needed");
+        tvObbStatus.setText("Game OBB:  " + (hasPerm ? "Auto-Copy Ready" : "Permission Needed"));
     }
 
     private void onStartGameClicked() {
@@ -205,21 +222,19 @@ public class TrialMainActivity extends Activity {
             return;
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
-            Intent intent = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                    Uri.parse("package:" + getPackageName()));
-            startActivity(intent);
+            startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
             return;
         }
         if (!Settings.canDrawOverlays(this)) {
-            Intent intent = new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-                    Uri.parse("package:" + getPackageName()));
-            startActivity(intent);
+            startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:" + getPackageName())));
             return;
         }
 
         progressBar.setVisibility(View.VISIBLE);
         btnStartGame.setEnabled(false);
-        btnStartGame.setText("SYNCING OBB & LAUNCHING...");
+        btnStartGame.setText("Preparing OBB...");
 
         new Thread(() -> {
             try {
@@ -228,14 +243,14 @@ public class TrialMainActivity extends Activity {
                 runOnUiThread(() -> {
                     progressBar.setVisibility(View.GONE);
                     btnStartGame.setEnabled(true);
-                    btnStartGame.setText("START GAME (AUTO OBB)");
+                    btnStartGame.setText("Start Game");
                     FeaturesticSdkHelper.launchVirtualGame(this, TARGET_PKG, null);
                 });
             } catch (Throwable t) {
                 runOnUiThread(() -> {
                     progressBar.setVisibility(View.GONE);
                     btnStartGame.setEnabled(true);
-                    btnStartGame.setText("START GAME (AUTO OBB)");
+                    btnStartGame.setText("Start Game");
                     Toast.makeText(this, "Launch failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
                 });
             }
@@ -255,10 +270,10 @@ public class TrialMainActivity extends Activity {
                     FeaturesticBoxCore.get().setInMemoryPluginUrl(ramUrl, "");
                     float mb = LocalSoRamServer.getLoadedSize() / (1024f * 1024f);
                     runOnUiThread(() -> {
-                        tvSoStatus.setText(String.format("Plugin .so: %s (%.2f MB in RAM)", name, mb));
-                        tvSoStatus.setTextColor(Color.parseColor("#4ADE80"));
-                        btnUploadSo.setText("CHANGE .SO (" + name + ")");
-                        Toast.makeText(this, ".so loaded into RAM!", Toast.LENGTH_SHORT).show();
+                        tvSoStatus.setText(String.format("Plugin .so:  %s (%.2f MB RAM)", name, mb));
+                        tvSoStatus.setTextColor(Color.parseColor("#30D158"));
+                        btnUploadSo.setText("Change .so (" + name + ")");
+                        Toast.makeText(this, ".so loaded into RAM", Toast.LENGTH_SHORT).show();
                     });
                 } catch (Throwable t) {
                     runOnUiThread(() -> Toast.makeText(this, "Invalid .so: " + t.getMessage(), Toast.LENGTH_LONG).show());
@@ -285,54 +300,66 @@ public class TrialMainActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
-    private LinearLayout makeCard() {
+    private LinearLayout makeGlassCard(String fillHex, String strokeHex) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(16), dp(16), dp(16), dp(16));
+        card.setPadding(dp(18), dp(14), dp(18), dp(14));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor("#111827"));
-        bg.setCornerRadius(dp(18));
-        bg.setStroke(dp(1), Color.parseColor("#1E293B"));
+        bg.setColor(Color.parseColor(fillHex));
+        bg.setCornerRadius(dp(22));
+        bg.setStroke(dp(1), Color.parseColor(strokeHex));
         card.setBackground(bg);
         card.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         return card;
     }
 
-    private TextView makeStatusRow(String text) {
+    private View makeDivider() {
+        View v = new View(this);
+        v.setBackgroundColor(Color.parseColor("#2C2C2E"));
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(1));
+        lp.topMargin = dp(8);
+        lp.bottomMargin = dp(8);
+        v.setLayoutParams(lp);
+        return v;
+    }
+
+    private TextView makeRow(String label, String val) {
         TextView tv = new TextView(this);
-        tv.setText(text);
-        tv.setTextColor(Color.parseColor("#CBD5E1"));
-        tv.setTextSize(13);
+        tv.setText(label + ":  " + val);
+        tv.setTextColor(Color.parseColor("#E5E5EA"));
+        tv.setTextSize(14);
         tv.setPadding(0, dp(4), 0, dp(4));
         return tv;
     }
 
-    private TextView makeChip(String text, String colorHex, Runnable onClick) {
+    private TextView makeApplePill(String text, String bgHex, String textHex, Runnable onClick) {
         TextView tv = new TextView(this);
         tv.setText(text);
-        tv.setTextColor(Color.WHITE);
-        tv.setTextSize(12);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
-        tv.setPadding(dp(14), dp(8), dp(14), dp(8));
+        tv.setTextColor(Color.parseColor(textHex));
+        tv.setTextSize(13);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        tv.setPadding(dp(18), dp(10), dp(18), dp(10));
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(Color.parseColor(colorHex));
-        bg.setCornerRadius(dp(20));
+        bg.setColor(Color.parseColor(bgHex));
+        bg.setCornerRadius(dp(22));
+        bg.setStroke(dp(1), Color.parseColor("#38383A"));
         tv.setBackground(bg);
         tv.setOnClickListener(v -> onClick.run());
         return tv;
     }
 
-    private TextView makeButton(String text, String bgHex, String textHex, Runnable onClick) {
+    private TextView makeAppleButton(String text, String bgHex, String textHex, Runnable onClick) {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(Color.parseColor(textHex));
-        tv.setTextSize(14);
-        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setTextSize(15);
+        tv.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
         tv.setGravity(Gravity.CENTER);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.parseColor(bgHex));
-        bg.setCornerRadius(dp(14));
+        bg.setCornerRadius(dp(16));
         tv.setBackground(bg);
         tv.setOnClickListener(v -> onClick.run());
         return tv;
