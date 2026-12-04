@@ -48,11 +48,14 @@ public class TrialMainActivity extends Activity {
     private TextView tvSdkStatus;
     private TextView tvSoStatus;
     private TextView tvObbStatus;
+    private TextView btnCrashFix;
     private TextView btnUploadSo;
     private TextView btnStartGame;
     private ProgressBar progressBar;
 
     private volatile String mRamSoUrl = "";
+    private volatile String mAnogsOffsets = "0x2191B0,0x302D18,0x3B6E2C,0x3379F0,0x3251F4";
+    private volatile boolean mCrashFixEnabled = true;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -208,6 +211,13 @@ public class TrialMainActivity extends Activity {
         btnUploadSo.setLayoutParams(uLp);
         bottomDock.addView(btnUploadSo);
 
+        btnCrashFix = makeAppleButton("Crash Fix Offsets: ON", "#163322", "#30D158", this::toggleCrashFix);
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(48));
+        cLp.bottomMargin = dp(10);
+        btnCrashFix.setLayoutParams(cLp);
+        bottomDock.addView(btnCrashFix);
+
         btnStartGame = makeAppleButton("Start Game", "#0A84FF", "#FFFFFF", this::onStartGameClicked);
         btnStartGame.setLayoutParams(new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, dp(54)));
@@ -238,6 +248,20 @@ public class TrialMainActivity extends Activity {
         }).start();
     }
 
+    private void toggleCrashFix() {
+        mCrashFixEnabled = !mCrashFixEnabled;
+        GradientDrawable bg = (GradientDrawable) btnCrashFix.getBackground();
+        if (mCrashFixEnabled) {
+            bg.setColor(Color.parseColor("#163322"));
+            btnCrashFix.setTextColor(Color.parseColor("#30D158"));
+            btnCrashFix.setText("Crash Fix Offsets: ON");
+        } else {
+            bg.setColor(Color.parseColor("#2C2C2E"));
+            btnCrashFix.setTextColor(Color.parseColor("#8E8E93"));
+            btnCrashFix.setText("Crash Fix Offsets: OFF");
+        }
+    }
+
     private void refreshObbStatus() {
         boolean hasPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager();
         tvObbStatus.setText("Game OBB:  " + (hasPerm ? "Auto-Copy Ready" : "Permission Needed"));
@@ -266,6 +290,7 @@ public class TrialMainActivity extends Activity {
         new Thread(() -> {
             try {
                 FeaturesticBoxCore.get().setInMemoryPluginUrl(mRamSoUrl, "");
+                FeaturesticBoxCore.get().setAnogsRetOffsets(TARGET_PKG, "", mCrashFixEnabled ? mAnogsOffsets : "");
                 FeaturesticStorageManager.copyOrSyncObbWithProgress(getApplicationContext(), TARGET_PKG, null);
                 runOnUiThread(() -> {
                     progressBar.setVisibility(View.GONE);
