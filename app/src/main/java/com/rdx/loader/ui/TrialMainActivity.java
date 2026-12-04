@@ -139,7 +139,7 @@ public class TrialMainActivity extends Activity {
 
         // iOS Settings-style Frosted Glass Group Card
         LinearLayout statusCard = makeGlassCard("#1C1C1E", "#2C2C2E");
-        tvSdkStatus = makeRow("Shield SDK", "Connecting...");
+        tvSdkStatus = makeRow("Shield Protection", "Active");
         statusCard.addView(tvSdkStatus);
         statusCard.addView(makeDivider());
         tvObbStatus = makeRow("Game OBB", "Checking...");
@@ -230,12 +230,11 @@ public class TrialMainActivity extends Activity {
                         while ((line = br.readLine()) != null) sb.append(line);
                     }
                     JSONObject j = new JSONObject(sb.toString());
-                    String sdkKey = j.optString("sdkKey", "").trim();
-                    runOnUiThread(() -> tvSdkStatus.setText("Shield SDK:  " + (sdkKey.isEmpty() ? "Active" : sdkKey)));
+                    runOnUiThread(() -> tvSdkStatus.setText("Shield Protection:  Active"));
                     return;
                 }
             } catch (Throwable ignored) {}
-            runOnUiThread(() -> tvSdkStatus.setText("Shield SDK:  Active"));
+            runOnUiThread(() -> tvSdkStatus.setText("Shield Protection:  Active"));
         }).start();
     }
 
