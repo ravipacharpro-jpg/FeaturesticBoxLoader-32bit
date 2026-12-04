@@ -149,6 +149,34 @@ public class TrialMainActivity extends Activity {
         statusCard.addView(tvSoStatus);
         topCol.addView(statusCard);
 
+        // SDK Info & Buy Card (fills middle space cleanly)
+        LinearLayout sdkCard = makeGlassCard("#111827", "#1F2937");
+        LinearLayout.LayoutParams sdkLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        sdkLp.topMargin = dp(14);
+        sdkCard.setLayoutParams(sdkLp);
+
+        TextView sdkTitle = new TextView(this);
+        sdkTitle.setText("About FeaturesticBox SDK");
+        sdkTitle.setTextColor(Color.WHITE);
+        sdkTitle.setTextSize(15);
+        sdkTitle.setTypeface(Typeface.create("sans-serif-medium", Typeface.BOLD));
+        sdkCard.addView(sdkTitle);
+
+        TextView sdkDesc = new TextView(this);
+        sdkDesc.setText("High-compatibility Android 10-16 virtual container with RAM-only .so loading, auto OBB sync, and CoreGuard anti-tamper protection.");
+        sdkDesc.setTextColor(Color.parseColor("#9CA3AF"));
+        sdkDesc.setTextSize(12);
+        sdkDesc.setPadding(0, dp(6), 0, dp(12));
+        sdkCard.addView(sdkDesc);
+
+        TextView btnBuy = makeAppleButton("Buy SDK  -  @FeaturesticOwner", "#1C2E4A", "#38BDF8",
+                () -> openUrl("https://t.me/FeaturesticOwner"));
+        btnBuy.setLayoutParams(new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(44)));
+        sdkCard.addView(btnBuy);
+        topCol.addView(sdkCard);
+
         scroll.addView(topCol);
         root.addView(scroll);
 
