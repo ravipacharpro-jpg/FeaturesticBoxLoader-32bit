@@ -1,0 +1,126 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RelativeLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/rootLockoutLayout"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#150202"
+    android:padding="24dp"
+    android:keepScreenOn="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_centerInParent="true"
+        android:gravity="center_horizontal"
+        android:orientation="vertical">
+
+        <!-- Flashing Warning Badge -->
+        <TextView
+            android:id="@+id/tvAlertBadge"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:background="#D32F2F"
+            android:paddingStart="16dp"
+            android:paddingTop="6dp"
+            android:paddingEnd="16dp"
+            android:paddingBottom="6dp"
+            android:text="CRITICAL SECURITY ALERT"
+            android:textColor="#FFFFFF"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:letterSpacing="0.1" />
+
+        <TextView
+            android:id="@+id/tvLockoutTitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:gravity="center"
+            android:text="DEVICE TERMINATED"
+            android:textColor="#FF1744"
+            android:textSize="26sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:id="@+id/tvLockoutSubtitle"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:gravity="center"
+            android:text="UNAUTHORIZED ACCESS / TAMPER DETECTED"
+            android:textColor="#FF8A80"
+            android:textSize="13sp"
+            android:textStyle="bold" />
+
+        <!-- Security Details Box -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:background="#2A0808"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:id="@+id/tvDeviceModel"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Target: Device Fingerprinted"
+                android:textColor="#FFCDD2"
+                android:textSize="13sp" />
+
+            <TextView
+                android:id="@+id/tvDeviceHwid"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="HWID: Scanning..."
+                android:textColor="#EF9A9A"
+                android:fontFamily="monospace"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/tvLockoutReason"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:text="Reason: SDK Container Lockout (Breach Detected)"
+                android:textColor="#FF5252"
+                android:textSize="12sp"
+                android:textStyle="italic" />
+        </LinearLayout>
+
+        <!-- Countdown Lockout Timer -->
+        <TextView
+            android:id="@+id/tvLockoutTimer"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="24dp"
+            android:fontFamily="monospace"
+            android:text="LOCKDOWN ACTIVE: 60:00"
+            android:textColor="#FFD600"
+            android:textSize="20sp"
+            android:textStyle="bold" />
+
+        <TextView
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:gravity="center"
+            android:text="Screen Wake-Lock engaged. Reverse-engineering attempts have been reported to the Master Panel."
+            android:textColor="#B0BEC5"
+            android:textSize="11sp" />
+
+    </LinearLayout>
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_alignParentBottom="true"
+        android:layout_centerHorizontal="true"
+        android:text="PROTECTED BY FEATURESTIC SECURITY ENGINE"
+        android:textColor="#78909C"
+        android:textSize="10sp"
+        android:letterSpacing="0.15" />
+
+</RelativeLayout>

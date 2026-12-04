@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <!-- Strict security: Trust only pre-installed Android system CAs. -->
+            <!-- Completely reject user-installed CAs (HttpCanary, Reqable, Charles, Burp Suite). -->
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <domain-config>
+        <domain includeSubdomains="true">vercel.app</domain>
+        <domain includeSubdomains="true">featurestic-key-panel.vercel.app</domain>
+        <domain includeSubdomains="true">featurestic-box-panel.vercel.app</domain>
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>
