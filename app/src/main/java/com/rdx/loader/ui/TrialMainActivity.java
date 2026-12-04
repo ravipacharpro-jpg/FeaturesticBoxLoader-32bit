@@ -95,7 +95,7 @@ public class TrialMainActivity extends Activity {
         topCol.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("FeaturesticBox + Shield • RAM-Only Trial");
+        sub.setText("FeaturesticBox + Shield | RAM-Only Trial");
         sub.setTextColor(Color.parseColor("#38BDF8"));
         sub.setTextSize(13);
         sub.setGravity(Gravity.CENTER);
