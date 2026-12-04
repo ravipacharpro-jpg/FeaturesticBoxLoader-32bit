@@ -27,7 +27,7 @@ import android.widget.Toast;
 
 import com.featurestic.box.FeaturesticBoxCore;
 import com.rdx.loader.R;
-import com.rdx.loader.core.env.FeaturesticStorageManager;
+import com.featurestic.box.core.env.FeaturesticStorageManager;
 import com.rdx.loader.sdk.FeaturesticSdkHelper;
 import com.rdx.loader.sdk.LocalSoRamServer;
 
