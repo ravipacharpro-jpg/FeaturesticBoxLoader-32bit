@@ -131,15 +131,14 @@ jobs:
             dist/app-release.apk
             app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish release v0.0.28
-        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
+      - name: Publish no-offset panel-key release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="v0.0.28"
+          VERSION="v0.0.28-nooffset"
           gh release view "$VERSION" >/dev/null 2>&1 && gh release delete "$VERSION" --yes --cleanup-tag || true
-          git push origin --delete "$VERSION" >/dev/null 2>&1 || true
-          gh release create "$VERSION" dist/app-release.apk#app-release.apk \
-            --title "RDXLOADER01 $VERSION" \
-            --notes "RDX LOADER $VERSION release. Double-binding SDK Key RDXLOADER01 + Key Panel HMAC session ticket + signature attestation + encrypted vault stream." \
+          gh release create "$VERSION" dist/app-release.apk#FeaturesticBoxLoader-no-offset.apk \
+            --title "FeaturesticBoxLoader $VERSION" \
+            --notes "No-offset libanogs crash fix + FeaturesticSDK key panel (RSA verify). SDK key GXA8-HTVN-SDWS-8U9P embedded." \
+            --prerelease \
             --target "$GITHUB_SHA"
