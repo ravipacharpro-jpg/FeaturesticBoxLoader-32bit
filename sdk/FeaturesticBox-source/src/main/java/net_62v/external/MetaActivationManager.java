@@ -1,6 +1,7 @@
 package net_62v.external;
 
 import android.MetaCore.RemoteManager;
+import android.content.Context;
 import org.lsposed.lsparanoid.Obfuscate;
 import com.featurestic.box.core.RNative;
 import com.featurestic.box.utils.Md5Utils;
@@ -14,6 +15,17 @@ public class MetaActivationManager {
             RemoteManager.getInstance().activateSdk(userkey);
         } catch (Throwable e) {
             e.printStackTrace();
+        }
+    }
+
+    /** Synchronous helper — call from a background thread. */
+    public static boolean activateSdkAndWait(Context context, String userkey) {
+        try {
+            RemoteManager manager = RemoteManager.getInstance();
+            manager.activateSdk(userkey);
+            return manager.awaitActivation(10000L);
+        } catch (Throwable e) {
+            return false;
         }
     }
 

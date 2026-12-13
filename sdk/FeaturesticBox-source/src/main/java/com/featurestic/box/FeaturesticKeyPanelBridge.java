@@ -2,18 +2,19 @@ package com.featurestic.box;
 
 import android.MetaCore.AdvancedPopupHelper;
 import android.content.Context;
+import android.util.Log;
 
 import androidx.annotation.Keep;
 
 import com.featurestic.box.FeaturesticBoxCore;
+import com.featurestic.box.auth.FeaturesticPanelAuth;
 import com.featurestic.box.utils.compat.NetworkSecurityGuard;
 
 /**
- * 1-Line Plug-and-Play Key Panel Bridge for FeaturesticBox.
- *
- * By default, keylessTestingMode is TRUE so the SDK runs 100% without a key
- * during development and testing. When your custom Key Panel is ready, call
- * enableCustomKeyPanel(...) or setKeyValidator(...) to enforce your license check.
+ * Key-panel bridge for FeaturesticBox. The only accepted panel is the fixed
+ * FeaturesticSDK key panel implemented by {@link FeaturesticPanelAuth}. Loader
+ * code can no longer inject an alternate endpoint, public key or validator.
+ * Keyless mode is off by default; it is a development-only override.
  */
 @Keep
 public final class FeaturesticKeyPanelBridge {
@@ -21,7 +22,10 @@ public final class FeaturesticKeyPanelBridge {
         boolean validateKey(Context context, String userKey);
     }
 
-    private static volatile boolean sKeylessTestingMode = true;
+    // STRICT: license enforcement ON by default. A validator must be configured
+    // via configureCustomKeyPanel() or setCustomKeyValidator(), otherwise access
+    // is blocked (fail-closed). Dev testing: setKeylessTestingMode(true).
+    private static volatile boolean sKeylessTestingMode = false;
     private static volatile String sPanelEndpointUrl = "";
     private static volatile String sPanelPublicKeyBase64 = "";
     private static volatile KeyValidator sCustomValidator;
@@ -37,15 +41,22 @@ public final class FeaturesticKeyPanelBridge {
         sKeylessTestingMode = keyless;
     }
 
+    /**
+     * Compatibility no-op. The old panel endpoint/key injection path was
+     * removed: verification always goes to FeaturesticPanelAuth.
+     */
     public static void configureCustomKeyPanel(
             String panelEndpointUrl, String publicKeyBase64, boolean enforceKeyCheck) {
-        sPanelEndpointUrl = panelEndpointUrl != null ? panelEndpointUrl.trim() : "";
-        sPanelPublicKeyBase64 = publicKeyBase64 != null ? publicKeyBase64.trim() : "";
+        Log.w("FeaturesticBox", "Legacy custom panel ignored; FeaturesticSDK panel is fixed.");
+        sPanelEndpointUrl = "";
+        sPanelPublicKeyBase64 = FeaturesticPanelAuth.getPublicKey();
         sKeylessTestingMode = !enforceKeyCheck;
     }
 
+    /** Compatibility no-op; custom validators cannot bypass the key panel. */
     public static void setCustomKeyValidator(KeyValidator validator) {
-        sCustomValidator = validator;
+        Log.w("FeaturesticBox", "Custom key validator ignored; FeaturesticSDK panel is authoritative.");
+        sCustomValidator = null;
     }
 
     public static String getPanelEndpointUrl() {
@@ -63,6 +74,8 @@ public final class FeaturesticKeyPanelBridge {
             return false;
         }
         if (sKeylessTestingMode) {
+            Log.w("FeaturesticBox", "KEYLESS TESTING MODE ACTIVE - license check disabled! " +
+                    "Call configureCustomKeyPanel() or setKeyValidator() before release.");
             FeaturesticAntiCrackVault.unlockLoaderLoginGate(ctx, userKey);
             return true;
         }
@@ -70,16 +83,13 @@ public final class FeaturesticKeyPanelBridge {
             showNeonStatusPopup();
             return false;
         }
-        KeyValidator validator = sCustomValidator;
-        if (validator != null) {
-            boolean valid = validator.validateKey(ctx, userKey);
-            if (!valid) {
-                showNeonStatusPopup();
-                return false;
-            }
-            return FeaturesticAntiCrackVault.unlockLoaderLoginGate(ctx, userKey);
+        boolean valid = FeaturesticPanelAuth.check(ctx, userKey);
+        if (!valid) {
+            Log.e("FeaturesticBox", "FeaturesticSDK panel rejected the key: " + FeaturesticPanelAuth.lastError);
+            showNeonStatusPopup();
+            return false;
         }
-        return true;
+        return FeaturesticAntiCrackVault.unlockLoaderLoginGate(ctx, userKey);
     }
 
     public static void showNeonStatusPopup() {

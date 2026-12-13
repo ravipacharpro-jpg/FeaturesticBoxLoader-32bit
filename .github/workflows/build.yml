@@ -131,11 +131,12 @@ jobs:
             dist/app-release.apk
             app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Publish release v0.0.22
+      - name: Publish release v0.0.28
+        if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          VERSION="v0.0.27"
+          VERSION="v0.0.28"
           gh release view "$VERSION" >/dev/null 2>&1 && gh release delete "$VERSION" --yes --cleanup-tag || true
           git push origin --delete "$VERSION" >/dev/null 2>&1 || true
           gh release create "$VERSION" dist/app-release.apk#app-release.apk \

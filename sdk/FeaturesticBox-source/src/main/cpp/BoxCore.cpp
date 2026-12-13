@@ -644,6 +644,8 @@ static FILE *safe_popen(const char *command, const char *type);
 static int safe_posix_spawn(pid_t *pid, const char *path, const void *file_actions, const void *attrp, char *const argv[], char *const envp[]);
 static int safe_posix_spawnp(pid_t *pid, const char *file, const void *file_actions, const void *attrp, char *const argv[], char *const envp[]);
 static int safe_execve(const char *pathname, char *const argv[], char *const envp[]);
+static int safe_dl_iterate_phdr(int (*callback)(struct dl_phdr_info *, size_t, void *), void *data);
+static void installLinkerDlIterateHookOnce();
 static void installOrReassertPassiveNativeCrashDiagnostics();
 static void initRealLibcProcessFunctions();
 static void initRealLibcFsFunctions();
@@ -1016,74 +1018,15 @@ static int patchAnogsCrashFixerCallback(struct dl_phdr_info *info, size_t /*size
 
     static constexpr uint32_t kArm64RetInsn = 0xD65F03C0U;
     static constexpr uint32_t kArm64BrX8Insn = 0xD61F0100U;
-    std::string hostPkg = getHostPackageFromCmdline();
-    std::string cfgPath = "/data/data/" + hostPkg + "/files/featurestic_anogs_offsets.txt";
 
-    std::string cfgTargetPkg;
-    std::string cfgBuildId;
-    std::string offsetsStr;
-    bool hasCfgFile = false;
-
-    int cfgFd = NativeVfsHook::rawDirectOpen(cfgPath.c_str(), O_RDONLY, 0);
-    if (cfgFd >= 0) {
-        char buf[2048] = {0};
-        ssize_t n = NativeVfsHook::rawDirectRead(cfgFd, buf, sizeof(buf) - 1);
-        NativeVfsHook::rawDirectClose(cfgFd);
-        if (n > 0) {
-            hasCfgFile = true;
-            buf[n] = '\0';
-            std::string raw(buf);
-            size_t firstBar = raw.find('|');
-            if (firstBar != std::string::npos) {
-                cfgTargetPkg = raw.substr(0, firstBar);
-                size_t secondBar = raw.find('|', firstBar + 1);
-                if (secondBar != std::string::npos) {
-                    cfgBuildId = raw.substr(firstBar + 1, secondBar - firstBar - 1);
-                    offsetsStr = raw.substr(secondBar + 1);
-                } else {
-                    offsetsStr = raw.substr(firstBar + 1);
-                }
-            } else {
-                offsetsStr = raw;
-            }
-        }
-    }
-
-    // Game-scoped enforcement: anogs patch ONLY applies to com.pubg.imobile
-    if (sActiveTargetPkg[0] != '\0' && strcmp(sActiveTargetPkg, "com.pubg.imobile") != 0) {
-        ALOGI("FeaturesticCore: skipping libanogs.so patch for non-target pkg=%s", sActiveTargetPkg);
-        sPatchedAnogsBase.store(base, std::memory_order_release);
-        return 1;
-    }
-    if (!cfgTargetPkg.empty() && cfgTargetPkg != "*" && cfgTargetPkg != "com.pubg.imobile") {
-        ALOGI("FeaturesticCore: skipping libanogs.so patch for cfgTargetPkg=%s", cfgTargetPkg.c_str());
-        sPatchedAnogsBase.store(base, std::memory_order_release);
-        return 1;
-    }
-
-    std::string currentBuildId = extractElfBuildIdHex(info);
-    bool buildChanged = (!cfgBuildId.empty() && !currentBuildId.empty() && cfgBuildId != currentBuildId);
-
+    // No-offset crash fix. The old build read featurestic_anogs_offsets.txt
+    // (panel/host supplied offsets) and fell back to hardcoded BGMI values, so
+    // every game update needed a new offset. That dependency is removed here,
+    // same as Mundo: traps are discovered from the live libanogs.so image.
+    // Mapped libanogs.so is the only gate - no hardcoded package name and no
+    // config file are needed for the fix to run.
+    (void)sActiveTargetPkg;
     std::vector<uintptr_t> offsets;
-    if (!buildChanged && !offsetsStr.empty()) {
-        const char *p = offsetsStr.c_str();
-        while (*p) {
-            while (*p == ' ' || *p == ',' || *p == '\n' || *p == '\r') ++p;
-            if (!*p) break;
-            char *endp = nullptr;
-            unsigned long long val = strtoull(p, &endp, 16);
-            if (endp > p && val >= 0x1000 && val < 0x10000000ULL) {
-                addUniqueOffset(offsets, static_cast<uintptr_t>(val), 24);
-            }
-            p = (endp && endp > p) ? endp : (p + 1);
-        }
-    }
-
-    // Only use hardcoded BGMI 4.7.0 defaults if no config file existed at all and target is BGMI (or unknown)
-    if (offsets.empty() && !hasCfgFile && !buildChanged &&
-        (sActiveTargetPkg[0] == '\0' || strcmp(sActiveTargetPkg, "com.pubg.imobile") == 0)) {
-        offsets = {0x2191B0, 0x302D18, 0x3B6E2C, 0x3379F0, 0x3251F4};
-    }
 
     // Accurate ARM64 auto-discovery in executable PT_LOAD segments:
     // 1) MOVZ W8, #0..15 ... BR X8 crash traps (e.g. sub_2191B0, sub_3B6E90)
@@ -1166,8 +1109,8 @@ static int patchAnogsCrashFixerCallback(struct dl_phdr_info *info, size_t /*size
     }
 
     if (patchedCount > 0) {
-        sPatchedAnogsBase.store(base, std::memory_order_release);
         std::string buildId = extractElfBuildIdHex(info);
+        std::string hostPkg = getHostPackageFromCmdline();
         std::string outLine = buildId + "|";
         for (size_t i = 0; i < offsets.size(); ++i) {
             char hexBuf[32];
@@ -1184,10 +1127,75 @@ static int patchAnogsCrashFixerCallback(struct dl_phdr_info *info, size_t /*size
         ALOGI("FeaturesticCore: applyCrashFixer patched %d/%zu libanogs.so offsets (buildId=%s)",
               patchedCount, offsets.size(), buildId.c_str());
     }
+
+    // Patch libanogs.so GOT entry for dl_iterate_phdr so null dlpi_name entries
+    // on Android 16+ never reach libanogs memcpy(dst, dlpi_name, 0x400).
+    static std::atomic<uintptr_t> sHookedAnogsDlIterateBase{0};
+    if (sHookedAnogsDlIterateBase.load(std::memory_order_acquire) != base && info->dlpi_phdr) {
+        const Elf64_Dyn *dyn = nullptr;
+        for (int i = 0; i < info->dlpi_phnum; ++i) {
+            if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
+                dyn = reinterpret_cast<const Elf64_Dyn *>(base + info->dlpi_phdr[i].p_vaddr);
+                break;
+            }
+        }
+        if (dyn) {
+            const Elf64_Sym *symtab = nullptr;
+            const char *strtab = nullptr;
+            const Elf64_Rela *jmprel = nullptr;
+            size_t jmprelSize = 0;
+            const Elf64_Rela *rela = nullptr;
+            size_t relaSize = 0;
+            for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; ++d) {
+                switch (d->d_tag) {
+                    case DT_SYMTAB:
+                        symtab = reinterpret_cast<const Elf64_Sym *>(d->d_un.d_ptr > base ? d->d_un.d_ptr : (base + d->d_un.d_ptr));
+                        break;
+                    case DT_STRTAB:
+                        strtab = reinterpret_cast<const char *>(d->d_un.d_ptr > base ? d->d_un.d_ptr : (base + d->d_un.d_ptr));
+                        break;
+                    case DT_JMPREL:
+                        jmprel = reinterpret_cast<const Elf64_Rela *>(d->d_un.d_ptr > base ? d->d_un.d_ptr : (base + d->d_un.d_ptr));
+                        break;
+                    case DT_PLTRELSZ:
+                        jmprelSize = d->d_un.d_val;
+                        break;
+                    case DT_RELA:
+                        rela = reinterpret_cast<const Elf64_Rela *>(d->d_un.d_ptr > base ? d->d_un.d_ptr : (base + d->d_un.d_ptr));
+                        break;
+                    case DT_RELASZ:
+                        relaSize = d->d_un.d_val;
+                        break;
+                    default:
+                        break;
+                }
+            }
+            auto patchDlIterate = [&](const Elf64_Rela *tbl, size_t cnt) {
+                if (!tbl || !symtab || !strtab) return;
+                for (size_t i = 0; i < cnt; ++i) {
+                    uint32_t symIdx = ELF64_R_SYM(tbl[i].r_info);
+                    if (symIdx == 0) continue;
+                    const char *symName = strtab + symtab[symIdx].st_name;
+                    if (symName && strcmp(symName, "dl_iterate_phdr") == 0) {
+                        void **gotSlot = reinterpret_cast<void **>(base + tbl[i].r_offset);
+                        patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(safe_dl_iterate_phdr));
+                    }
+                }
+            };
+            if (jmprel && jmprelSize >= sizeof(Elf64_Rela)) patchDlIterate(jmprel, jmprelSize / sizeof(Elf64_Rela));
+            if (rela && relaSize >= sizeof(Elf64_Rela)) patchDlIterate(rela, relaSize / sizeof(Elf64_Rela));
+            sHookedAnogsDlIterateBase.store(base, std::memory_order_release);
+        }
+    }
+
+    // Mark this mapping processed even if the scanner found no traps, so the
+    // watcher thread does not re-scan the same libanogs.so every second.
+    sPatchedAnogsBase.store(base, std::memory_order_release);
     return 1;
 }
 
 static void tryHookTargetLibrariesGot() {
+    installLinkerDlIterateHookOnce();
 #if defined(__aarch64__)
     dl_iterate_phdr(patchAnogsCrashFixerCallback, nullptr);
 #endif
@@ -1231,6 +1239,7 @@ static void *targetLibsGotWatcherThreadMain(void * /*arg*/) {
 }
 
 static void startTargetLibsWatcherThread() {
+    installLinkerDlIterateHookOnce();
     static std::atomic<bool> sStarted{false};
     bool expected = false;
     if (sStarted.compare_exchange_strong(expected, true)) {
@@ -2383,8 +2392,11 @@ static int (*sOrigDlIteratePhdr)(int (*)(struct dl_phdr_info *, size_t, void *),
 static void *(*sOrigDlsym)(void *, const char *) = nullptr;
 
 static int safe_dl_iterate_phdr_cb(struct dl_phdr_info *info, size_t size, void *data) {
-    if (info != nullptr && info->dlpi_name != nullptr) {
-        const char *name = info->dlpi_name;
+    if (info == nullptr || info->dlpi_name == nullptr || info->dlpi_name[0] != '/' ||
+        info->dlpi_phdr == nullptr || info->dlpi_phnum == 0) {
+        return 0;
+    }
+    const char *name = info->dlpi_name;
         if (strstr(name, "Featurestic") != nullptr
                 || strstr(name, "featurestic") != nullptr
                 || strstr(name, "SandHook") != nullptr
@@ -2402,11 +2414,14 @@ static int safe_dl_iterate_phdr_cb(struct dl_phdr_info *info, size_t size, void 
                 || strstr(name, "substrate") != nullptr
                 || strstr(name, "Substrate") != nullptr
                 || strstr(name, "blackbox") != nullptr
-                || strstr(name, "BlackBox") != nullptr) {
+                || strstr(name, "BlackBox") != nullptr
+                || strstr(name, "memfd:") != nullptr
+                || strstr(name, "/proc/") != nullptr
+                || strstr(name, "rdx") != nullptr
+                || strstr(name, "anon:") != nullptr) {
             // Stealth masking: hide container and hooking libraries from anti-cheat
             return 0;
         }
-    }
     auto *proxy = reinterpret_cast<DlIterateProxyData *>(data);
     if (proxy != nullptr && proxy->origCallback != nullptr) {
         return proxy->origCallback(info, size, proxy->origArg);
@@ -2417,11 +2432,38 @@ static int safe_dl_iterate_phdr_cb(struct dl_phdr_info *info, size_t size, void 
 static int safe_dl_iterate_phdr(int (*callback)(struct dl_phdr_info *, size_t, void *), void *data) {
     if (callback == nullptr) return 0;
     DlIterateProxyData proxy{callback, data};
-    return sOrigDlIteratePhdr ? sOrigDlIteratePhdr(safe_dl_iterate_phdr_cb, &proxy) : 0;
+    return sOrigDlIteratePhdr
+        ? sOrigDlIteratePhdr(safe_dl_iterate_phdr_cb, &proxy)
+        : ::dl_iterate_phdr(safe_dl_iterate_phdr_cb, &proxy);
+}
+
+static void installLinkerDlIterateHookOnce() {
+#if defined(__aarch64__)
+    static std::atomic<bool> sInstalled{false};
+    bool expected = false;
+    if (!sInstalled.compare_exchange_strong(expected, true)) return;
+    void *linker = xdl_open("linker64", XDL_TRY_FORCE_LOAD);
+    if (!linker) linker = xdl_open("/apex/com.android.runtime/bin/linker64", XDL_TRY_FORCE_LOAD);
+    if (!linker) linker = xdl_open("/system/bin/linker64", XDL_TRY_FORCE_LOAD);
+    if (linker) {
+        void *sym = xdl_dsym(linker, "__loader_dl_iterate_phdr", nullptr);
+        if (!sym) sym = xdl_sym(linker, "__loader_dl_iterate_phdr", nullptr);
+        if (sym) {
+            A64HookFunction(sym, reinterpret_cast<void *>(safe_dl_iterate_phdr),
+                            reinterpret_cast<void **>(&sOrigDlIteratePhdr));
+            ALOGI("FeaturesticCore: Hooked linker64 __loader_dl_iterate_phdr=%p orig=%p",
+                  sym, reinterpret_cast<void *>(sOrigDlIteratePhdr));
+        }
+        xdl_close(linker);
+    }
+#endif
 }
 
 static void *safe_dlsym(void *handle, const char *symbol) {
     if (symbol != nullptr) {
+        if (strcmp(symbol, "dl_iterate_phdr") == 0) {
+            return reinterpret_cast<void *>(safe_dl_iterate_phdr);
+        }
         if (strstr(symbol, "A64HookFunction") != nullptr
                 || strstr(symbol, "SandHook") != nullptr
                 || strstr(symbol, "DobbyHook") != nullptr
@@ -2438,7 +2480,7 @@ static void *safe_dlsym(void *handle, const char *symbol) {
             return nullptr;
         }
     }
-    return sOrigDlsym ? sOrigDlsym(handle, symbol) : nullptr;
+    return sOrigDlsym ? sOrigDlsym(handle, symbol) : ::dlsym(handle, symbol);
 }
 
 static void (*sOrigAndroidLogAssert)(const char *, const char *, const char *, ...) = nullptr;
@@ -2743,38 +2785,7 @@ void clearSdkSession(JNIEnv *, jclass) {
     sdkSessionSigning.clear();
 }
 
-jstring getSdkPanelEndpoint(JNIEnv *env, jclass) {
-    if (env == nullptr) return nullptr;
-    static const uint8_t encoded[] = {
-        0x39, 0xD3, 0x58, 0xA9, 0x00, 0x2C, 0xCD, 0x6B, 0xEB, 0x51,
-        0x1D, 0xA0, 0xE4, 0x36, 0xD2, 0x75, 0x3D, 0xC8, 0x4D, 0xBD,
-        0x16, 0x64, 0x91, 0x20, 0xF0, 0x1E, 0x1F, 0xA0, 0xFA, 0x3B,
-        0xDF, 0x61, 0x30, 0xDF, 0x5F, 0xBC, 0x01, 0x60, 0x87, 0x36,
-        0xB5, 0x5F, 0x01, 0xAD, 0xE1, 0x34, 0xD6, 0x22, 0x32, 0xC8,
-        0x42, 0xB7, 0x16, 0x75, 0x96, 0x6A, 0xEB, 0x58, 0x1F,
-    };
-    static const uint8_t mask[] = {
-        0x51, 0xA7, 0x2C, 0xD9, 0x73, 0x16, 0xE2, 0x44,
-        0x9B, 0x30, 0x6F, 0xC1, 0x88, 0x5A, 0xB3, 0x0D,
-    };
-
-    std::string decoded(sizeof(encoded), '\0');
-    uint64_t integrity = UINT64_C(14695981039346656037);
-    for (size_t i = 0; i < sizeof(encoded); ++i) {
-        const char value = static_cast<char>(encoded[i] ^ mask[i % sizeof(mask)]);
-        decoded[i] = value;
-        integrity ^= static_cast<uint8_t>(value);
-        integrity *= UINT64_C(1099511628211);
-    }
-    if (integrity != UINT64_C(0x0A098F4850C5A25A)) {
-        std::fill(decoded.begin(), decoded.end(), '\0');
-        return nullptr;
-    }
-    jstring result = env->NewStringUTF(decoded.c_str());
-    std::fill(decoded.begin(), decoded.end(), '\0');
-    return result;
-}
-}
+} // namespace (legacy V3 panel endpoint removed)
 
 
 JNIEnv *getEnv() {
@@ -3174,7 +3185,6 @@ static JNINativeMethod gMethods[] = {
         {"verifyInstalledIdentity", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)Z", (void *) verifyInstalledIdentity},
         {"isSdkSessionValid", "(J)Z", (void *) isSdkSessionValid},
         {"clearSdkSession", "()V", (void *) clearSdkSession},
-        {"getSdkPanelEndpoint", "()Ljava/lang/String;", (void *) getSdkPanelEndpoint},
         {"loadSoFromBytes", "([B)Z", (void *) loadSoFromBytes},
 };
 

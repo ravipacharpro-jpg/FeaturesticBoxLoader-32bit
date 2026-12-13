@@ -139,32 +139,27 @@ public class RNative {
 
     public static native boolean loadSoFromBytes(byte[] soBytes);
 
-    private static String extractQueryParam(String urlStr, String key) {
+    private static String extractQueryParam(String url, String key) {
+        if (url == null) return "";
         try {
-            android.net.Uri uri = android.net.Uri.parse(urlStr);
-            String v = uri.getQueryParameter(key);
-            return v != null ? v : "";
-        } catch (Throwable t) {
-            return "";
-        }
+            String q = url.contains("?") ? url.substring(url.indexOf('?') + 1) : "";
+            for (String pair : q.split("&")) {
+                String[] kv = pair.split("=", 2);
+                if (kv.length == 2 && kv[0].equals(key)) return java.net.URLDecoder.decode(kv[1], "UTF-8");
+            }
+        } catch (Throwable ignored) {}
+        return "";
     }
 
     private static boolean loadSingleMemfdSo(String urlStr, String expectedSha) {
         byte[] soBytes = null;
         java.net.HttpURLConnection conn = null;
         try {
-            String ticket = extractQueryParam(urlStr, "ticket");
-            String serial = extractQueryParam(urlStr, "serial");
-
             conn = (java.net.HttpURLConnection) new java.net.URL(urlStr).openConnection();
             conn.setConnectTimeout(15000);
             conn.setReadTimeout(30000);
             conn.setInstanceFollowRedirects(true);
             conn.setRequestProperty("User-Agent", "FeaturesticBox/1.0");
-            conn.setRequestProperty("X-App-Signature", "F3A79DECCFA75D9FB303C9FC34A7FDE628B99057644DD9415702436DCD042F41");
-            if (!ticket.isEmpty()) {
-                conn.setRequestProperty("X-Stream-Ticket", ticket);
-            }
             if (conn.getResponseCode() != 200) {
                 android.util.Log.e(TAG, "Multi-SO HTTP " + conn.getResponseCode() + " for: " + urlStr);
                 return false;
@@ -181,19 +176,19 @@ public class RNative {
             }
             if (soBytes == null || soBytes.length < 64) return false;
 
-            // Decrypt RDXV2ENC wire-encrypted payload in RAM
-            if (soBytes.length > 8
-                    && soBytes[0] == 'R' && soBytes[1] == 'D' && soBytes[2] == 'X' && soBytes[3] == 'V'
-                    && soBytes[4] == '2' && soBytes[5] == 'E' && soBytes[6] == 'N' && soBytes[7] == 'C') {
+            // Decrypt RDXV2ENC wire payload in RAM (matches Shield panel encryption).
+            if (soBytes.length > 8 && soBytes[0] == 'R' && soBytes[1] == 'D' && soBytes[2] == 'X'
+                    && soBytes[3] == 'V' && soBytes[4] == '2' && soBytes[5] == 'E' && soBytes[6] == 'N' && soBytes[7] == 'C') {
+                String ticket = extractQueryParam(urlStr, "ticket");
+                String serial = extractQueryParam(urlStr, "serial");
                 java.security.MessageDigest mdKey = java.security.MessageDigest.getInstance("SHA-256");
-                byte[] encKey = mdKey.digest(("RDX_STREAM_ENC_V2:" + ticket + ":" + serial).getBytes(StandardCharsets.UTF_8));
-                byte[] decrypted = new byte[soBytes.length - 8];
-                for (int i = 0; i < decrypted.length; i++) {
-                    decrypted[i] = (byte) (soBytes[8 + i] ^ encKey[i & 31]);
-                }
+                byte[] encKey = mdKey.digest(("RDX_STREAM_ENC_V2:" + ticket + ":" + serial)
+                        .getBytes(java.nio.charset.StandardCharsets.UTF_8));
+                byte[] dec = new byte[soBytes.length - 8];
+                for (int i = 0; i < dec.length; i++) dec[i] = (byte) (soBytes[8 + i] ^ encKey[i & 31]);
                 java.util.Arrays.fill(soBytes, (byte) 0);
                 java.util.Arrays.fill(encKey, (byte) 0);
-                soBytes = decrypted;
+                soBytes = dec;
             }
 
             if (!expectedSha.isEmpty()) {
@@ -223,29 +218,18 @@ public class RNative {
     }
 
     private static boolean loadMemfdPluginFromConfig(Context ctx) {
-        if (ctx != null) {
-            try {
-                java.io.File legacy = new java.io.File(ctx.getFilesDir(), "featurestic_memfd_plugin.txt");
-                if (legacy.exists()) legacy.delete();
-            } catch (Throwable ignored) {}
-
-            boolean hasOverlay = true;
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.M) {
-                hasOverlay = android.provider.Settings.canDrawOverlays(ctx);
-            }
-            boolean hasStorage = true;
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                hasStorage = android.os.Environment.isExternalStorageManager();
-            }
-            if (!hasOverlay || !hasStorage) {
-                android.util.Log.e(TAG, "BLOCKED: .so will not load. Missing required permissions: overlay=" + hasOverlay + ", storage=" + hasStorage);
-                return false;
-            }
-        }
-        String raw = com.featurestic.box.FeaturesticBoxCore.getInMemoryPluginPayload();
-        if (raw == null || raw.trim().isEmpty()) return false;
+        if (ctx == null) return false;
+        java.io.File cfg = new java.io.File(ctx.getFilesDir(), "featurestic_memfd_plugin.txt");
+        if (!cfg.isFile() || cfg.length() == 0) return false;
         try {
-            raw = raw.trim();
+            byte[] cfgBuf = new byte[(int) Math.min(cfg.length(), 16384)];
+            int n;
+            try (java.io.FileInputStream fis = new java.io.FileInputStream(cfg)) {
+                n = fis.read(cfgBuf);
+            }
+            if (n <= 0) return false;
+            String raw = new String(cfgBuf, 0, n, StandardCharsets.UTF_8).trim();
+            if (raw.isEmpty()) return false;
 
             // Support multiple .so entries in sequential order (delimited by comma, semicolon, or newline)
             String[] entries = raw.split("[,;\\n]+");
@@ -381,7 +365,6 @@ public class RNative {
             String expectedSigningSha256);
     public static native boolean isSdkSessionValid(long currentTime);
     public static native void clearSdkSession();
-    public static native String getSdkPanelEndpoint();
 
     @Keep
     private static boolean verifyServerSignature(String canonical, String signatureBase64) {

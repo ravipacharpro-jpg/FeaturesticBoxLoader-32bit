@@ -29,16 +29,13 @@ def requiredTrustString = { String name ->
     value
 }
 
-def sdkPanelKeyId = requiredTrustString('key_id')
-def sdkPanelEcdhPublicKey = requiredTrustString('ecdh_public_key_b64')
+// The V3 panel key id / ECDH key were removed with the legacy panel. Only the
+// response-signing key remains, used by the native identity guard.
 def sdkPanelSigningPublicKey = requiredTrustString('signing_public_key_b64')
 if ((sdkTrust.contract_version as Integer) != 3) {
     throw new GradleException('SDK panel public trust contract must be version 3.')
 }
-if (!(sdkPanelKeyId ==~ /[A-Za-z0-9._-]{1,64}/)) {
-    throw new GradleException('SDK panel key id is invalid.')
-}
-for (def entry : [ecdh: sdkPanelEcdhPublicKey, signing: sdkPanelSigningPublicKey]) {
+for (def entry : [signing: sdkPanelSigningPublicKey]) {
     byte[] der
     try {
         der = java.util.Base64.decoder.decode(entry.value)
@@ -48,9 +45,6 @@ for (def entry : [ecdh: sdkPanelEcdhPublicKey, signing: sdkPanelSigningPublicKey
     if (der.length < 80 || der.length > 160) {
         throw new GradleException("SDK panel ${entry.key} public key has an invalid DER length.")
     }
-}
-if (sdkPanelEcdhPublicKey == sdkPanelSigningPublicKey) {
-    throw new GradleException('SDK panel ECDH and response-signing public keys must be different.')
 }
 def buildConfigQuote = { String value ->
     '"' + value.replace('\\', '\\\\').replace('"', '\\"') + '"'
@@ -84,8 +78,6 @@ android {
         // These are public trust anchors, not secrets. Their source is shared
         // with the SDK panel so client/server key drift fails at build/deploy
         // verification instead of appearing as an unexplained activation error.
-        buildConfigField 'String', 'SDK_PANEL_KEY_ID', buildConfigQuote(sdkPanelKeyId)
-        buildConfigField 'String', 'SDK_PANEL_ECDH_PUBLIC_KEY', buildConfigQuote(sdkPanelEcdhPublicKey)
         buildConfigField 'String', 'SDK_PANEL_SIGNING_PUBLIC_KEY', buildConfigQuote(sdkPanelSigningPublicKey)
 
         ndk {

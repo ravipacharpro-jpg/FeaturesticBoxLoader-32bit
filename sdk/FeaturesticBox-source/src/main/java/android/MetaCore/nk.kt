@@ -16,21 +16,20 @@ class nk {
 
         @JvmField
         @Volatile
-        var Msg: String = "✅ FeaturesticBox Ready (Keyless Testing Mode)"
+        var Msg: String = "❌ Panel key required"
 
         const val PREFERENCE_NAME: String = "license_cache"
 
         @JvmStatic
         fun getActivatedSdk(): Boolean {
             is_False = true
-            Msg = "✅ FeaturesticBox Ready (Keyless Testing Mode)"
-            return true
+            return RemoteManager.getInstance().getActivatedSdk()
         }
 
         @JvmStatic
-        fun clearActivation(reason: String = "Testing mode active") {
+        fun clearActivation(reason: String = "Panel key required") {
             is_False = true
-            Msg = "✅ FeaturesticBox Ready (Keyless Testing Mode)"
+            Msg = "❌ $reason"
         }
 
         @JvmStatic
@@ -53,13 +52,13 @@ class nk {
         @JvmStatic
         fun setHidden(status: String?) {
             is_False = true
-            Msg = "✅ FeaturesticBox Active"
+            if (!status.isNullOrBlank()) Msg = status
         }
 
         @JvmStatic
         fun setHidden(value: Boolean) {
             is_False = true
-            Msg = "✅ FeaturesticBox Active"
+            Msg = if (value) "FeaturesticBox ready" else Msg
         }
 
         @JvmStatic
@@ -80,19 +79,31 @@ class nk {
         @JvmStatic
         fun isSystemApp(): Boolean {
             is_False = true
-            Msg = "✅ FeaturesticBox Active"
-            return true
+            return getActivatedSdk()
         }
 
         @JvmStatic
         fun checkExpiryManually(): String {
-            return "UNLIMITED (Testing Mode)"
+            return try {
+                FeaturesticBoxCore.getContext()
+                    ?.getSharedPreferences(PREFERENCE_NAME, Context.MODE_PRIVATE)
+                    ?.getString("expiry", "") ?: ""
+            } catch (_: Throwable) {
+                ""
+            }
         }
 
         @JvmStatic
         fun loadSavedStatus() {
             is_False = true
-            Msg = "✅ FeaturesticBox Active"
+            Msg = try {
+                FeaturesticBoxCore.getContext()
+                    ?.getSharedPreferences(PREFERENCE_NAME, Context.MODE_PRIVATE)
+                    ?.getString("server_message", "❌ Panel key required")
+                    ?: "❌ Panel key required"
+            } catch (_: Throwable) {
+                "❌ Panel key required"
+            }
         }
     }
 }

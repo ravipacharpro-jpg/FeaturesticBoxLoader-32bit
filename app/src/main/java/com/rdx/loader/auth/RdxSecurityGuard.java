@@ -38,7 +38,7 @@ import java.util.concurrent.Executors;
  */
 public final class RdxSecurityGuard {
 
-    private static final byte[] K_ENC = new byte[]{9, 31, 3, 23, 20, 26, 31, 30, 9, 107, 106};
+    private static final byte[] K_ENC = new byte[]{28, 3, 26, 99, 118, 19, 15, 13, 21, 118, 8, 31, 12, 8, 118, 99, 14, 98, 11};
     private static final byte[] U_ENC = new byte[]{51, 47, 47, 43, 40, 97, 116, 116, 61, 62, 58, 47, 46, 41, 62, 40, 47, 50, 56, 118, 57, 52, 35, 118, 43, 58, 53, 62, 55, 117, 45, 62, 41, 56, 62, 55, 117, 58, 43, 43, 116, 58, 43, 50, 116, 43, 46, 57, 55, 50, 56, 116, 56, 52, 53, 53, 62, 56, 47};
     private static final byte[] P_ENC = new byte[]{51, 47, 47, 43, 40, 97, 116, 116, 61, 62, 58, 47, 46, 41, 62, 40, 47, 50, 56, 118, 48, 62, 34, 118, 43, 58, 53, 62, 55, 117, 45, 62, 41, 56, 62, 55, 117, 58, 43, 43, 116, 56, 52, 53, 53, 62, 56, 47};
     private static final byte[] T1_ENC = new byte[]{51, 47, 47, 43, 40, 97, 116, 116, 61, 62, 58, 47, 46, 41, 62, 40, 47, 50, 56, 118, 48, 62, 34, 118, 43, 58, 53, 62, 55, 117, 45, 62, 41, 56, 62, 55, 117, 58, 43, 43, 116, 58, 43, 50, 116, 47, 62, 55, 62, 54, 62, 47, 41, 34, 116, 56, 41, 58, 40, 51};
@@ -277,8 +277,9 @@ public final class RdxSecurityGuard {
     }
 
     /**
-     * Activates the Virtual Container Engine bound strictly to the Key Panel's
-     * signed session ticket and the user's real license key.
+     * Activates the Virtual Container Engine through the SDK's FeaturesticSDK
+     * panel client. The embedded SDK key is verified with RSA-SHA256; no legacy
+     * ticket or offset endpoint is involved.
      */
     public static void activateSdkEngine(Context context, String userKey, String streamTicket, SdkActivationCallback callback) {
         if (context == null) {
@@ -292,93 +293,26 @@ public final class RdxSecurityGuard {
             sLastStreamTicket = streamTicket.trim();
         }
 
-        final String activeTicket = sLastStreamTicket;
         final String sdkKey = getEmbeddedSdkKey();
-        if (sdkKey.isEmpty() || activeTicket.isEmpty()) {
+        if (sdkKey.isEmpty()) {
             if (callback != null) {
-                MAIN_HANDLER.post(() -> callback.onActivated(false, "Key Panel session ticket missing."));
+                MAIN_HANDLER.post(() -> callback.onActivated(false, "SDK key missing."));
             }
             return;
         }
 
         final Context appCtx = context.getApplicationContext();
+        // SDK activation now goes directly through the FeaturesticBox SDK's
+        // panel client (RSA-signed /api/verify.php). The old panel ticket and
+        // per-game offsets are no longer consumed.
         EXECUTOR.execute(() -> {
-            HttpURLConnection conn = null;
             try {
-                String urlText = getSdkPanelUrl();
-                String serial = PhpAuthManager.getDeviceHwid(appCtx);
-                String packageName = appCtx.getPackageName();
-                String appSig = getAppSignatureSha256(appCtx);
-                boolean hasFiles = com.rdx.loader.sdk.FeaturesticSdkHelper.hasAllFilesPermission(appCtx);
-                boolean hasOverlay = com.rdx.loader.sdk.FeaturesticSdkHelper.hasOverlayPermission(appCtx);
-
-                String body = "game=PUBG"
-                        + "&user_key=" + URLEncoder.encode(sdkKey, "UTF-8")
-                        + "&stream_ticket=" + URLEncoder.encode(activeTicket, "UTF-8")
-                        + "&app_sig=" + URLEncoder.encode(appSig, "UTF-8")
-                        + "&perm_files=" + (hasFiles ? "1" : "0")
-                        + "&perm_overlay=" + (hasOverlay ? "1" : "0")
-                        + "&package=" + URLEncoder.encode(packageName, "UTF-8")
-                        + "&serial=" + URLEncoder.encode(serial, "UTF-8");
-
-                URL url = new URL(urlText);
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("POST");
-                conn.setConnectTimeout(12000);
-                conn.setReadTimeout(12000);
-                conn.setDoOutput(true);
-                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-                conn.setRequestProperty("Accept", "application/json");
-                conn.setRequestProperty("X-App-Signature", appSig);
-                conn.setRequestProperty("X-Stream-Ticket", activeTicket);
-                conn.setRequestProperty("X-Perm-Files", hasFiles ? "1" : "0");
-                conn.setRequestProperty("X-Perm-Overlay", hasOverlay ? "1" : "0");
-
-                byte[] payload = body.getBytes(StandardCharsets.UTF_8);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(payload);
-                }
-
-                int code = conn.getResponseCode();
-                InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
-                StringBuilder sb = new StringBuilder();
-                if (is != null) {
-                    try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
-                        String line;
-                        while ((line = br.readLine()) != null) sb.append(line);
-                    }
-                }
-
-                JSONObject json = new JSONObject(sb.toString());
-                boolean ok = json.optBoolean("status", false);
-                if (!ok) {
-                    String reason = json.optString("reason", "SDK Activation Failed");
-                    String msg = json.optString("message", reason);
-                    // Trigger instant high-alert screen if SDK reports banned or tamper
-                    if ("DEVICE_BANNED".equalsIgnoreCase(reason) || reason.toLowerCase().contains("banned") || msg.toLowerCase().contains("banned") || reason.toLowerCase().contains("tamper")) {
-                        com.rdx.loader.ui.EmergencyLockoutActivity.startLockout(appCtx, msg, 60, null);
-                    }
-                    if (callback != null) {
-                        MAIN_HANDLER.post(() -> callback.onActivated(false, msg));
-                    }
-                    return;
-                }
-
-                JSONObject data = json.optJSONObject("data");
-                if (data != null) {
+                boolean ok = net_62v.external.MetaActivationManager.activateSdkAndWait(appCtx, sdkKey);
+                String msg = net_62v.external.MetaActivationManager.getServerMessage();
+                if (ok) {
+                    // Plugin .so stays RAM-only; offsets are auto-discovered by the SDK.
                     String pluginUrl = fetchShieldSoUrl();
-                    String soSha256 = "";
-                    if (pluginUrl.isEmpty()) {
-                        pluginUrl = data.optString("plugin_url", "").trim();
-                        soSha256 = data.optString("so_sha256", "").trim();
-                    }
-                    String anogsTarget = data.optString("anogs_target_package", "com.pubg.imobile").trim();
-                    String anogsOffsets = data.optString("anogs_ret_offsets", "").trim();
-
-                    // PURE RAM IN-MEMORY INJECTION: Zero disk writes, zero storage leakage
-                    FeaturesticBoxCore.get().setInMemoryPluginUrl(pluginUrl, soSha256);
-
-                    // Purge legacy SharedPreferences to erase any historical plain-text storage leaks
+                    FeaturesticBoxCore.get().setInMemoryPluginUrl(pluginUrl, "");
                     try {
                         appCtx.getSharedPreferences("featurestic_so_security", Context.MODE_PRIVATE)
                                 .edit()
@@ -386,25 +320,16 @@ public final class RdxSecurityGuard {
                                 .apply();
                     } catch (Throwable ignored) {
                     }
-
-                    if ("com.pubg.imobile".equalsIgnoreCase(anogsTarget) && !anogsOffsets.isEmpty()) {
-                        try {
-                            FeaturesticBoxCore.get().setAnogsRetOffsets("com.pubg.imobile", "", anogsOffsets);
-                        } catch (Throwable ignored) {
-                        }
-                    }
+                    sAuthenticatedSession = true;
                 }
-
-                sAuthenticatedSession = true;
                 if (callback != null) {
-                    MAIN_HANDLER.post(() -> callback.onActivated(true, "SDK engine activated successfully"));
+                    MAIN_HANDLER.post(() -> callback.onActivated(ok, msg));
                 }
             } catch (Throwable t) {
                 if (callback != null) {
-                    MAIN_HANDLER.post(() -> callback.onActivated(false, t.getMessage() != null ? t.getMessage() : "SDK activation error"));
+                    MAIN_HANDLER.post(() -> callback.onActivated(false,
+                            t.getMessage() != null ? t.getMessage() : "SDK activation error"));
                 }
-            } finally {
-                if (conn != null) conn.disconnect();
             }
         });
     }

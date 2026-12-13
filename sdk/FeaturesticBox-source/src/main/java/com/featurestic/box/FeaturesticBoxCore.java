@@ -23,6 +23,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
+import android.util.Log;
 import me.weishu.reflection.Reflection;
 
 import java.io.File;
@@ -85,6 +86,24 @@ public class FeaturesticBoxCore extends ClientConfiguration {
     private AppConfig appConfig;
     private volatile boolean mAttachedBaseContext = false;
     private volatile boolean mCreated = false;
+
+    // Startup profiling ON. Logs each phase via Log.d(TAG, "[STARTUP] ...").
+    // Disable with setStartupTimingEnabled(false) if not needed.
+    private static volatile boolean sStartupTimingEnabled = true;
+
+    public static void setStartupTimingEnabled(boolean enabled) {
+        sStartupTimingEnabled = enabled;
+    }
+
+    private static long timingStart() {
+        return sStartupTimingEnabled ? System.currentTimeMillis() : 0L;
+    }
+
+    private static void timingLog(String label, long startMs) {
+        if (sStartupTimingEnabled) {
+            Log.d(TAG, "[STARTUP] " + label + ": " + (System.currentTimeMillis() - startMs) + "ms");
+        }
+    }
 
     public static FeaturesticBoxCore get() {
         return sFeaturesticBoxCore;
@@ -254,6 +273,7 @@ public class FeaturesticBoxCore extends ClientConfiguration {
         }
         mAttachedBaseContext = true;
 
+        final long t0 = timingStart();
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 Class<?> hab = Class.forName("org.lsposed.hiddenapibypass.HiddenApiBypass");
@@ -262,23 +282,31 @@ public class FeaturesticBoxCore extends ClientConfiguration {
             }
         } catch (Throwable ignored) {
         }
+        timingLog("HiddenApiBypass", t0);
+        final long t1 = timingStart();
         try {
             if (sContext != null) {
                 Reflection.unseal(sContext);
             }
         } catch (Throwable ignored) {
         }
+        timingLog("Reflection.unseal", t1);
+        final long t2 = timingStart();
         try {
             if (sContext != null) {
                 sContext.getPackageManager();
             }
         } catch (Throwable ignored) {
         }
+        timingLog("getPackageManager", t2);
+        final long t3 = timingStart();
         try {
             initNotificationManager();
         } catch (Throwable ignored) {
         }
+        timingLog("initNotificationManager", t3);
 
+        final long t4 = timingStart();
         String processName = getProcessName(getContext());
         String hostPkg = FeaturesticBoxCore.getHostPkg();
         String vboxServiceSuffix = ":core";
@@ -289,6 +317,7 @@ public class FeaturesticBoxCore extends ClientConfiguration {
         } catch (Throwable ignored) {
         }
 
+        timingLog("getProcessName", t4);
         if (processName.equals(hostPkg)) {
             mProcessType = ProcessType.Main;
         } else if (processName.endsWith(vboxServiceSuffix)) {
@@ -297,10 +326,12 @@ public class FeaturesticBoxCore extends ClientConfiguration {
             mProcessType = ProcessType.BAppClient;
         }
 
+        final long t5 = timingStart();
         try {
             BEnvironment.load();
         } catch (Throwable ignored) {
         }
+        timingLog("BEnvironment.load", t5);
 
         if (isServerProcess()) {
             if (RemoteManager.sEnableDaemonService) {
@@ -316,10 +347,13 @@ public class FeaturesticBoxCore extends ClientConfiguration {
                 }
             }
         }
+        final long t6 = timingStart();
         try {
             HookManager.get().init();
         } catch (Throwable ignored) {
         }
+        timingLog("HookManager.init", t6);
+        timingLog("doAttachBaseContext TOTAL", t0);
     }
 
     public void doCreate(Context context) {
@@ -338,6 +372,7 @@ public class FeaturesticBoxCore extends ClientConfiguration {
         }
         mCreated = true;
 
+        final long dc0 = timingStart();
         // fix contentProvider
         if (isFeaturesticProcess()) {
             try {
@@ -345,12 +380,16 @@ public class FeaturesticBoxCore extends ClientConfiguration {
             } catch (Throwable ignored) {
             }
         }
+        timingLog("doCreate:ContentProvider", dc0);
+        final long dc1 = timingStart();
         if (!isServerProcess()) {
             try {
                 ServiceManager.initFeaturesticManager();
             } catch (Throwable ignored) {
             }
         }
+        timingLog("doCreate:ServiceManager", dc1);
+        final long dc2 = timingStart();
         if (isMainProcess()) {
             try {
                 com.featurestic.box.utils.compat.FeaturesticProcessWarmer.preWarmInBackground(getContext());
@@ -359,6 +398,8 @@ public class FeaturesticBoxCore extends ClientConfiguration {
             } catch (Throwable ignored) {
             }
         }
+        timingLog("doCreate:Warmers", dc2);
+        timingLog("doCreate TOTAL", dc0);
     }
 
     public static Object mainThread() {
@@ -664,23 +705,54 @@ public class FeaturesticBoxCore extends ClientConfiguration {
         return !GmsCore.isInstalledGoogleService(userId);
     }
 
+    /**
+     * Compatibility no-op. The SDK now discovers libanogs.so crash traps from
+     * the live ELF image at runtime, so callers never need to add or sync
+     * offsets. A stale offset file from an older build is removed so it cannot
+     * affect a later launch.
+     */
     public void setAnogsRetOffsets(String offsetsCsv) {
-        setAnogsRetOffsets("", "", offsetsCsv);
+        clearLegacyAnogsOffsets();
     }
 
+    /** Compatibility no-op; see {@link #setAnogsRetOffsets(String)}. */
     public void setAnogsRetOffsets(String targetPackage, String offsetsCsv) {
-        setAnogsRetOffsets(targetPackage, "", offsetsCsv);
+        clearLegacyAnogsOffsets();
     }
 
+    /** Compatibility no-op; see {@link #setAnogsRetOffsets(String)}. */
     public void setAnogsRetOffsets(String targetPackage, String buildId, String offsetsCsv) {
+        clearLegacyAnogsOffsets();
+    }
+
+    private void clearLegacyAnogsOffsets() {
         try {
             Context ctx = getContext();
             if (ctx == null) return;
-            String pkg = targetPackage != null ? targetPackage.trim() : "";
-            String bid = buildId != null ? buildId.trim() : "";
-            String offs = offsetsCsv != null ? offsetsCsv.trim() : "";
-            String payload = pkg + "|" + bid + "|" + offs;
-            java.io.File file = new java.io.File(ctx.getFilesDir(), "featurestic_anogs_offsets.txt");
+            java.io.File stale = new java.io.File(ctx.getFilesDir(), "featurestic_anogs_offsets.txt");
+            if (stale.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                stale.delete();
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    public void setInMemoryPluginUrl(String url, String expectedSha256) {
+        try {
+            Context ctx = getContext();
+            if (ctx == null) return;
+            java.io.File file = new java.io.File(ctx.getFilesDir(), "featurestic_memfd_plugin.txt");
+            String cleanUrl = url != null ? url.trim() : "";
+            if (cleanUrl.isEmpty()) {
+                if (file.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    file.delete();
+                }
+                return;
+            }
+            String sha = expectedSha256 != null ? expectedSha256.trim() : "";
+            String payload = cleanUrl + "|" + sha;
             try (java.io.FileOutputStream fos = new java.io.FileOutputStream(file, false)) {
                 fos.write(payload.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             }
@@ -688,53 +760,10 @@ public class FeaturesticBoxCore extends ClientConfiguration {
         }
     }
 
-    private static volatile String sInMemoryPluginPayload = "";
-
-    public void setInMemoryPluginUrl(String url, String expectedSha256) {
-        try {
-            Context ctx = getContext();
-            if (ctx != null) {
-                java.io.File legacy = new java.io.File(ctx.getFilesDir(), "featurestic_memfd_plugin.txt");
-                if (legacy.exists()) legacy.delete();
-            }
-            String cleanUrl = url != null ? url.trim() : "";
-            if (cleanUrl.isEmpty()) {
-                sInMemoryPluginPayload = "";
-                try {
-                    Bundle b = new Bundle();
-                    b.putString("payload", "");
-                    ProviderCall.callSafely(ProxyManifest.getBindProvider(), "SET_MEMFD_PAYLOAD", null, b);
-                } catch (Throwable ignored) {}
-                return;
-            }
-            String sha = expectedSha256 != null ? expectedSha256.trim() : "";
-            sInMemoryPluginPayload = cleanUrl + "|" + sha;
-            try {
-                Bundle b = new Bundle();
-                b.putString("payload", sInMemoryPluginPayload);
-                ProviderCall.callSafely(ProxyManifest.getBindProvider(), "SET_MEMFD_PAYLOAD", null, b);
-            } catch (Throwable ignored) {}
-        } catch (Throwable ignored) {
-        }
-    }
-
-    public static String getInMemoryPluginPayload() {
-        if (sInMemoryPluginPayload != null && !sInMemoryPluginPayload.isEmpty()) {
-            return sInMemoryPluginPayload;
-        }
-        try {
-            Bundle res = ProviderCall.callSafely(ProxyManifest.getBindProvider(), "GET_MEMFD_PAYLOAD", null, new Bundle());
-            if (res != null) {
-                String p = res.getString("payload", "");
-                if (p != null && !p.isEmpty()) {
-                    sInMemoryPluginPayload = p;
-                    return p;
-                }
-            }
-        } catch (Throwable ignored) {}
-        return "";
-    }
-
+    /**
+     * Diagnostic only: offsets auto-discovered at runtime from libanogs.so.
+     * These are never fed back into the crash fix, which is always automatic.
+     */
     public String getDiscoveredAnogsOffsets() {
         try {
             Context ctx = getContext();
@@ -1438,6 +1467,21 @@ public class FeaturesticBoxCore extends ClientConfiguration {
 
     public void setAutopilotGamingEngineEnabled(boolean enabled) {
         com.featurestic.box.utils.compat.FeaturesticAutopilotEngine.setAutopilotEnabled(enabled);
+    }
+
+    /**
+     * Compatibility helper for loaders: returns the active cloud plugin URL plus
+     * expected SHA-256 as "url|sha" (or empty). The .so itself is NEVER written to
+     * disk — it is decrypted and loaded RAM-only via memfd.
+     */
+    public static String getInMemoryPluginPayload() {
+        try {
+            String url = com.featurestic.box.FeaturesticCloudPluginLoader.getActivePluginUrl();
+            if (url == null || url.trim().isEmpty()) return "";
+            return url.trim();
+        } catch (Throwable ignored) {
+            return "";
+        }
     }
 
     public void setCloudPluginUrl(String pluginSoUrl) {
