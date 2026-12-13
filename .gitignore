@@ -9,3 +9,5 @@
 .externalNativeBuild/
 .cxx/
 build_out/
+
+*.apk
