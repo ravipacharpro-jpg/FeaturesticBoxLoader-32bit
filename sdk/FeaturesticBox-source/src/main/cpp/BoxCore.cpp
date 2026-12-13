@@ -1109,6 +1109,9 @@ static int patchAnogsCrashFixerCallback(struct dl_phdr_info *info, size_t /*size
     }
 
     if (patchedCount > 0) {
+        // Mark only after a successful patch. If the scanner found nothing yet
+        // (code mapped but not ready), the watcher must retry this mapping.
+        sPatchedAnogsBase.store(base, std::memory_order_release);
         std::string buildId = extractElfBuildIdHex(info);
         std::string hostPkg = getHostPackageFromCmdline();
         std::string outLine = buildId + "|";
@@ -1188,9 +1191,6 @@ static int patchAnogsCrashFixerCallback(struct dl_phdr_info *info, size_t /*size
         }
     }
 
-    // Mark this mapping processed even if the scanner found no traps, so the
-    // watcher thread does not re-scan the same libanogs.so every second.
-    sPatchedAnogsBase.store(base, std::memory_order_release);
     return 1;
 }
 
