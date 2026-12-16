@@ -31,7 +31,7 @@ public final class AppConfig {
     public static final String LOADER_WORKSPACE_SLUG = "featurestic-box-loader";
     public static final String SDK_LICENSE_KEY     = com.rdx.loader.auth.RdxSecurityGuard.getEmbeddedSdkKey();
     public static final String PHP_GAME_TAG        = "PUBG";
-    public static final boolean ENABLE_PANEL_AUTH  = true;
+    public static final boolean ENABLE_PANEL_AUTH  = false;
     public static final boolean ALLOW_DEMO_FALLBACK_WHEN_UNCONFIGURED = false;
     public static final String MASTER_TEST_KEY     = "RDXLOADER01";
 
