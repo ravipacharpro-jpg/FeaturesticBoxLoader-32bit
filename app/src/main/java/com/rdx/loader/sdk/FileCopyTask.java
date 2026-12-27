@@ -417,7 +417,7 @@ public class FileCopyTask {
                                 progressCallback.onProgress(pct, totalDone, totalBytes, src.getName());
                             }
                         }
-                        out.flush();
+                        out.force(false);
                     }
 
                     if (tmp.length() >= MIN_VALID_OBB_BYTES) {
