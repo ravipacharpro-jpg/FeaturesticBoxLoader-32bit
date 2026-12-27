@@ -33,6 +33,8 @@
 #include <pthread.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <elf.h>
+#include <link.h>
 #include <android/dlext.h>
 #include <dlfcn.h>
 
@@ -368,27 +370,118 @@ static size_t getSysPageSize() {
     return sPageSize;
 }
 
-#if defined(__LP64__)
-static int sJemallocMapbitsBaseIdx = -1;
-static int sJemallocMapbitsStride = 1;
-static bool sJemallocCalibrated = false;
 static std::atomic<int> sSuppressedFreeCount{0};
 static std::atomic<int> sSuppressedRefBaseCount{0};
 
-static inline uintptr_t untagPtr(const void *p) {
-    return reinterpret_cast<uintptr_t>(p) & UINT64_C(0x00FFFFFFFFFFFFFF);
-}
-
 static bool isPageMappedSafe(uintptr_t addr) {
+#if defined(__LP64__)
     if (addr < 0x10000ULL || addr >= UINT64_C(0x0001000000000000)) {
         return false;
     }
+#else
+    if (addr < 0x10000U) {
+        return false;
+    }
+#endif
     uintptr_t pageBase = addr & ~uintptr_t(0xFFF);
     unsigned char vec = 0;
     return mincore(reinterpret_cast<void *>(pageBase), 4096, &vec) == 0;
 }
 
+#if defined(__LP64__)
+static int sJemallocMapbitsBaseIdx = -1;
+static int sJemallocMapbitsStride = 1;
+static bool sJemallocCalibrated = false;
+
+static inline uintptr_t untagPtr(const void *p) {
+    return reinterpret_cast<uintptr_t>(p) & UINT64_C(0x00FFFFFFFFFFFFFF);
+}
+
 // Jemalloc heuristics removed to prevent false positives on Android Scudo allocator.
+#else
+static uintptr_t sJe32ChunkMask = 0x7FFFFU; // 512KB (lg_chunk=19) on 32-bit Bionic jemalloc
+static size_t sJe32ChunkNpages = 128U;
+static size_t sJe32MapBias = 2U;
+static std::atomic<bool> sJe32Calibrated{false};
+
+static void ensureJemalloc32Calibrated() {
+    if (sJe32Calibrated.load(std::memory_order_acquire)) return;
+    static std::mutex sCalMutex;
+    std::lock_guard<std::mutex> lk(sCalMutex);
+    if (sJe32Calibrated.load(std::memory_order_relaxed)) return;
+
+    uintptr_t mask = 0x7FFFFU;
+    size_t npages = 128U;
+    size_t bias = 2U;
+    bool gotMask = false;
+    bool gotBias = false;
+
+    void *libc = xdl_open("libc.so", XDL_TRY_FORCE_LOAD);
+    if (libc != nullptr) {
+        void *symMask = xdl_dsym(libc, "je_chunksize_mask", nullptr);
+        if (symMask != nullptr) {
+            mask = *reinterpret_cast<const uintptr_t *>(symMask);
+            if (mask >= 0xFFFFU && ((mask + 1U) & mask) == 0) {
+                npages = (mask + 1U) >> 12;
+                gotMask = true;
+            }
+        }
+        void *symNpages = xdl_dsym(libc, "je_chunk_npages", nullptr);
+        if (symNpages != nullptr) {
+            size_t n = *reinterpret_cast<const size_t *>(symNpages);
+            if (n >= 16U && n <= 4096U) {
+                npages = n;
+            }
+        }
+        void *symBias = xdl_dsym(libc, "je_map_bias", nullptr);
+        if (symBias != nullptr) {
+            size_t b = *reinterpret_cast<const size_t *>(symBias);
+            if (b >= 1U && b < npages) {
+                bias = b;
+                gotBias = true;
+            }
+        }
+        xdl_close(libc);
+    }
+
+    if (!gotBias) {
+        void *probe = malloc(16);
+        if (probe != nullptr) {
+            uintptr_t u = reinterpret_cast<uintptr_t>(probe);
+            if (!gotMask) {
+                uintptr_t c512 = u & ~uintptr_t(0x7FFFFU);
+                uintptr_t c2m = u & ~uintptr_t(0x1FFFFFU);
+                if (isPageMappedSafe(c512) && !isPageMappedSafe(c2m)) {
+                    mask = 0x7FFFFU;
+                    npages = 128U;
+                }
+            }
+            uintptr_t pChunk = u & ~mask;
+            size_t pInd = (u - pChunk) >> 12;
+            if (isPageMappedSafe(pChunk) && pInd >= 1U && pInd < npages) {
+                for (size_t b = 1U; b <= 16U && b <= pInd; ++b) {
+                    uintptr_t slot = pChunk + 0x3cU + (pInd - b) * 4U;
+                    if (isPageMappedSafe(slot)) {
+                        uint32_t mb = *reinterpret_cast<const volatile uint32_t *>(slot);
+                        if ((mb & 0x1U) != 0 && (mb & 0x2U) == 0) {
+                            bias = b;
+                            gotBias = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            free(probe);
+        }
+    }
+
+    sJe32ChunkMask = mask;
+    sJe32ChunkNpages = npages;
+    sJe32MapBias = bias;
+    sJe32Calibrated.store(true, std::memory_order_release);
+    ALOGI("HeapGuard32: Calibrated jemalloc chunkMask=0x%zX npages=%zu mapBias=%zu (symBias=%d)",
+          static_cast<size_t>(sJe32ChunkMask), sJe32ChunkNpages, sJe32MapBias, gotBias ? 1 : 0);
+}
 #endif
 
 struct UnwindBacktraceState {
@@ -468,6 +561,51 @@ static void safe_free(void *ptr) {
                 }
                 return;
             }
+        }
+    }
+#else
+    uintptr_t uptr = reinterpret_cast<uintptr_t>(ptr);
+    if (uptr < 0x10000U || !isPageMappedSafe(uptr)) {
+        int cnt = ++sSuppressedFreeCount;
+        if (cnt <= 32) {
+            ALOGW("HeapGuard32: SUPPRESSED unmapped free(%p) [tid=%d, count=%d]",
+                  ptr, static_cast<int>(gettid()), cnt);
+        }
+        return;
+    }
+    ensureJemalloc32Calibrated();
+    uintptr_t chunk = uptr & ~sJe32ChunkMask;
+    size_t pageind = (uptr - chunk) >> 12;
+    if (!isPageMappedSafe(chunk)) {
+        int cnt = ++sSuppressedFreeCount;
+        if (cnt <= 32) {
+            ALOGW("HeapGuard32: SUPPRESSED non-chunk free(%p, chunk=%p) [tid=%d, count=%d]",
+                  ptr, reinterpret_cast<void *>(chunk), static_cast<int>(gettid()), cnt);
+        }
+        return;
+    }
+    if (pageind > 0 && pageind < sJe32MapBias) {
+        int cnt = ++sSuppressedFreeCount;
+        if (cnt <= 32) {
+            ALOGW("HeapGuard32: SUPPRESSED invalid pageind free(%p, pageind=%zu, bias=%zu) [tid=%d, count=%d]",
+                  ptr, pageind, sJe32MapBias, static_cast<int>(gettid()), cnt);
+        }
+        return;
+    }
+    if (pageind >= sJe32MapBias && pageind < sJe32ChunkNpages) {
+        uintptr_t mapSlot = chunk + 0x3cU + (pageind - sJe32MapBias) * 4U;
+        if (!isPageMappedSafe(mapSlot)) {
+            return;
+        }
+        uint32_t mapbits = *reinterpret_cast<const volatile uint32_t *>(mapSlot);
+        if ((mapbits & 0x1U) == 0) {
+            int cnt = ++sSuppressedFreeCount;
+            if (cnt <= 32) {
+                ALOGW("HeapGuard32: SUPPRESSED unallocated jemalloc free(%p, chunk=%p, pageind=%zu, mapbits=0x%x) [tid=%d, count=%d]",
+                      ptr, reinterpret_cast<void *>(chunk), pageind, mapbits,
+                      static_cast<int>(gettid()), cnt);
+            }
+            return;
         }
     }
 #endif
@@ -604,7 +742,6 @@ static bool checkMapsForInjectedTools() {
     return false;
 }
 
-#if defined(__LP64__)
 static void safe_free(void *ptr);
 static void safe_delete_sized(void *ptr, size_t size);
 static int safe_kill(pid_t pid, int sig);
@@ -662,22 +799,27 @@ static void patchGotSlotSafe(void **slot, void *replacement) {
     }
 }
 
-static void processElfRelaTable(uintptr_t baseAddr,
-                                const Elf64_Rela *rela,
-                                size_t relaCount,
-                                const Elf64_Sym *symtab,
-                                const char *strtab,
-                                bool hookMemoryAllocator) {
-    if (!rela || !symtab || !strtab) return;
+template <typename RelEntryT, typename SymT>
+static void processElfRelocTableImpl(uintptr_t baseAddr,
+                                     const RelEntryT *rels,
+                                     size_t relCount,
+                                     const SymT *symtab,
+                                     const char *strtab,
+                                     bool hookMemoryAllocator) {
+    if (!rels || !symtab || !strtab) return;
     initRealLibcProcessFunctions();
     initRealLibcFsFunctions();
-    for (size_t i = 0; i < relaCount; ++i) {
-        uint32_t symIdx = ELF64_R_SYM(rela[i].r_info);
+    for (size_t i = 0; i < relCount; ++i) {
+#if defined(__LP64__)
+        uint32_t symIdx = ELF64_R_SYM(rels[i].r_info);
+#else
+        uint32_t symIdx = ELF32_R_SYM(rels[i].r_info);
+#endif
         if (symIdx == 0) continue;
         const char *symName = strtab + symtab[symIdx].st_name;
         if (!symName || symName[0] == '\0') continue;
 
-        void **gotSlot = reinterpret_cast<void **>(baseAddr + rela[i].r_offset);
+        void **gotSlot = reinterpret_cast<void **>(baseAddr + rels[i].r_offset);
         // 1. Scoped memory allocator guard (protects against jemalloc unallocated free aborts; never touch UE4 engine allocator)
         if (hookMemoryAllocator) {
             if (strcmp(symName, "free") == 0
@@ -689,7 +831,9 @@ static void processElfRelaTable(uintptr_t baseAddr,
         }
 
         // 2. Process termination & signal interception
-        if (strcmp(symName, "exit") == 0) {
+        if (strcmp(symName, "dl_iterate_phdr") == 0) {
+            patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(safe_dl_iterate_phdr));
+        } else if (strcmp(symName, "exit") == 0) {
             patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(safe_exit));
         } else if (strcmp(symName, "_exit") == 0 || strcmp(symName, "_Exit") == 0) {
             patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(safe__exit));
@@ -853,26 +997,29 @@ static int hookTargetLibrariesGotCallback(struct dl_phdr_info *info, size_t /*si
     ALOGI("FeaturesticCore: Scoped GOT hook target detected: %s (base=%p)",
           info->dlpi_name, reinterpret_cast<void *>(info->dlpi_addr));
 
-    const Elf64_Dyn *dyn = nullptr;
+    const ElfW(Dyn) *dyn = nullptr;
     for (int i = 0; i < info->dlpi_phnum; ++i) {
         if (info->dlpi_phdr[i].p_type == PT_DYNAMIC) {
-            dyn = reinterpret_cast<const Elf64_Dyn *>(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
+            dyn = reinterpret_cast<const ElfW(Dyn) *>(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr);
             break;
         }
     }
     if (!dyn) return 0;
 
-    const Elf64_Sym *symtab = nullptr;
+    const ElfW(Sym) *symtab = nullptr;
     const char *strtab = nullptr;
-    const Elf64_Rela *jmprel = nullptr;
+    uintptr_t jmprelAddr = 0;
     size_t jmprelSize = 0;
-    const Elf64_Rela *rela = nullptr;
+    uintptr_t pltrelType = 0;
+    const ElfW(Rela) *rela = nullptr;
     size_t relaSize = 0;
+    const ElfW(Rel) *rel = nullptr;
+    size_t relSize = 0;
 
-    for (const Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; ++d) {
+    for (const ElfW(Dyn) *d = dyn; d->d_tag != DT_NULL; ++d) {
         switch (d->d_tag) {
             case DT_SYMTAB:
-                symtab = reinterpret_cast<const Elf64_Sym *>(
+                symtab = reinterpret_cast<const ElfW(Sym) *>(
                         d->d_un.d_ptr > info->dlpi_addr ? d->d_un.d_ptr : (info->dlpi_addr + d->d_un.d_ptr));
                 break;
             case DT_STRTAB:
@@ -880,18 +1027,27 @@ static int hookTargetLibrariesGotCallback(struct dl_phdr_info *info, size_t /*si
                         d->d_un.d_ptr > info->dlpi_addr ? d->d_un.d_ptr : (info->dlpi_addr + d->d_un.d_ptr));
                 break;
             case DT_JMPREL:
-                jmprel = reinterpret_cast<const Elf64_Rela *>(
-                        d->d_un.d_ptr > info->dlpi_addr ? d->d_un.d_ptr : (info->dlpi_addr + d->d_un.d_ptr));
+                jmprelAddr = d->d_un.d_ptr > info->dlpi_addr ? d->d_un.d_ptr : (info->dlpi_addr + d->d_un.d_ptr);
                 break;
             case DT_PLTRELSZ:
                 jmprelSize = d->d_un.d_val;
                 break;
+            case DT_PLTREL:
+                pltrelType = static_cast<uintptr_t>(d->d_un.d_val);
+                break;
             case DT_RELA:
-                rela = reinterpret_cast<const Elf64_Rela *>(
+                rela = reinterpret_cast<const ElfW(Rela) *>(
                         d->d_un.d_ptr > info->dlpi_addr ? d->d_un.d_ptr : (info->dlpi_addr + d->d_un.d_ptr));
                 break;
             case DT_RELASZ:
                 relaSize = d->d_un.d_val;
+                break;
+            case DT_REL:
+                rel = reinterpret_cast<const ElfW(Rel) *>(
+                        d->d_un.d_ptr > info->dlpi_addr ? d->d_un.d_ptr : (info->dlpi_addr + d->d_un.d_ptr));
+                break;
+            case DT_RELSZ:
+                relSize = d->d_un.d_val;
                 break;
             default:
                 break;
@@ -899,11 +1055,27 @@ static int hookTargetLibrariesGotCallback(struct dl_phdr_info *info, size_t /*si
     }
 
     if (symtab && strtab) {
-        if (jmprel && jmprelSize >= sizeof(Elf64_Rela)) {
-            processElfRelaTable(info->dlpi_addr, jmprel, jmprelSize / sizeof(Elf64_Rela), symtab, strtab, hookMemoryAllocator);
+        if (jmprelAddr != 0) {
+#if defined(__LP64__)
+            bool useRela = (pltrelType == 0 || pltrelType == DT_RELA);
+#else
+            bool useRela = (pltrelType == DT_RELA);
+#endif
+            if (useRela && jmprelSize >= sizeof(ElfW(Rela))) {
+                processElfRelocTableImpl(info->dlpi_addr,
+                                         reinterpret_cast<const ElfW(Rela) *>(jmprelAddr),
+                                         jmprelSize / sizeof(ElfW(Rela)), symtab, strtab, hookMemoryAllocator);
+            } else if (!useRela && jmprelSize >= sizeof(ElfW(Rel))) {
+                processElfRelocTableImpl(info->dlpi_addr,
+                                         reinterpret_cast<const ElfW(Rel) *>(jmprelAddr),
+                                         jmprelSize / sizeof(ElfW(Rel)), symtab, strtab, hookMemoryAllocator);
+            }
         }
-        if (rela && relaSize >= sizeof(Elf64_Rela)) {
-            processElfRelaTable(info->dlpi_addr, rela, relaSize / sizeof(Elf64_Rela), symtab, strtab, hookMemoryAllocator);
+        if (rela && relaSize >= sizeof(ElfW(Rela))) {
+            processElfRelocTableImpl(info->dlpi_addr, rela, relaSize / sizeof(ElfW(Rela)), symtab, strtab, hookMemoryAllocator);
+        }
+        if (rel && relSize >= sizeof(ElfW(Rel))) {
+            processElfRelocTableImpl(info->dlpi_addr, rel, relSize / sizeof(ElfW(Rel)), symtab, strtab, hookMemoryAllocator);
         }
         if (isHdmpve) {
             sHdmpveGotHooked.store(true, std::memory_order_release);
@@ -916,6 +1088,8 @@ static int hookTargetLibrariesGotCallback(struct dl_phdr_info *info, size_t /*si
 
 static std::atomic<uintptr_t> sPatchedAnogsBase{0};
 static char sActiveTargetPkg[128] = {0};
+
+#if defined(__aarch64__)
 
 static bool isArm64FnBoundaryInsn(uint32_t ins) {
     if (ins == 0xD65F03C0U || ins == 0xD65F0BFFU || ins == 0xD65F0FFFU) return true; // RET / RETAA / RETAB
@@ -1216,6 +1390,7 @@ static int patchAnogsCrashFixerCallback(struct dl_phdr_info *info, size_t /*size
 
     return 1;
 }
+#endif
 
 static void tryHookTargetLibrariesGot() {
     installLinkerDlIterateHookOnce();
@@ -1276,7 +1451,6 @@ static inline void startHdmpveWatcherThread() {
 static inline void tryHookHdmpveGot() {
     tryHookTargetLibrariesGot();
 }
-#endif
 
 static void recordNativeCrashOffsetLog(int sig, int siCode, uintptr_t faultAddr, void *ucontext) {
     uintptr_t pcAddr = 0;
@@ -2511,9 +2685,7 @@ static void safe_android_log_assert(const char *cond, const char *tag, const cha
 }
 
 static void installHeapAndRefBaseSafetyGuards() {
-#if defined(__LP64__)
     tryHookHdmpveGot();
-#endif
 }
 
 static int countMappedGameLibraries() {
@@ -2829,9 +3001,7 @@ void BoxCore::onNativeLibraryLoaded(const char *libPath) {
                 || strstr(libPath, "FeaturesticPlugin") != nullptr) {
             sGameLibLoadedCount.fetch_add(1, std::memory_order_relaxed);
         }
-#if defined(__LP64__)
         tryHookTargetLibrariesGot();
-#endif
     }
     installOrReassertPassiveNativeCrashDiagnostics();
     sanitizeInheritedPtyFileDescriptors();
@@ -2983,9 +3153,7 @@ void init(JNIEnv *env, jobject clazz, jint api_level) {
     sanitizeInheritedPtyFileDescriptors();
     installOrReassertPassiveNativeCrashDiagnostics();
     NativeVfsHook::init();
-#if defined(__LP64__)
     startHdmpveWatcherThread();
-#endif
 
     jclass localClass = env->FindClass(VMCORE_CLASS);
     if (localClass == nullptr) {
