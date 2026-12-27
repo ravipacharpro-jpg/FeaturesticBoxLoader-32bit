@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <unordered_set>
 #include <vector>
 #include <cstdint>
 #include <cstdlib>
@@ -548,6 +549,120 @@ static void logCurrentThreadBacktrace() {
     }
 }
 
+static std::mutex sAnogsAllocMutex;
+static std::unordered_set<uintptr_t> sAnogsPageAllocs;
+static std::atomic<int> sAnogsBlockedPageFreeCount{0};
+
+static inline void recordAnogsPageAlloc(void *p) {
+    if (p == nullptr) return;
+    uintptr_t u = reinterpret_cast<uintptr_t>(p);
+    if ((u & 0xFFFU) == 0) {
+        std::lock_guard<std::mutex> lk(sAnogsAllocMutex);
+        sAnogsPageAllocs.insert(u);
+    }
+}
+
+static void *anogs_malloc(size_t size) {
+    void *p = malloc(size);
+    recordAnogsPageAlloc(p);
+    return p;
+}
+
+static void *anogs_calloc(size_t nmemb, size_t size) {
+    void *p = calloc(nmemb, size);
+    recordAnogsPageAlloc(p);
+    return p;
+}
+
+static void *anogs_realloc(void *ptr, size_t size) {
+    if (ptr != nullptr) {
+        uintptr_t u = reinterpret_cast<uintptr_t>(ptr);
+        if ((u & 0xFFFU) == 0) {
+            bool owned = false;
+            {
+                std::lock_guard<std::mutex> lk(sAnogsAllocMutex);
+                owned = (sAnogsPageAllocs.find(u) != sAnogsPageAllocs.end());
+            }
+            if (!owned) {
+                void *p = malloc(size);
+                recordAnogsPageAlloc(p);
+                return p;
+            }
+        }
+    }
+    void *newPtr = realloc(ptr, size);
+    if (newPtr != nullptr && newPtr != ptr && ptr != nullptr) {
+        uintptr_t u = reinterpret_cast<uintptr_t>(ptr);
+        if ((u & 0xFFFU) == 0) {
+            std::lock_guard<std::mutex> lk(sAnogsAllocMutex);
+            sAnogsPageAllocs.erase(u);
+        }
+    }
+    recordAnogsPageAlloc(newPtr);
+    return newPtr;
+}
+
+static int anogs_posix_memalign(void **memptr, size_t alignment, size_t size) {
+    int rc = posix_memalign(memptr, alignment, size);
+    if (rc == 0 && memptr != nullptr) {
+        recordAnogsPageAlloc(*memptr);
+    }
+    return rc;
+}
+
+static void safe_free(void *ptr);
+static void terminateCallingThreadCleanly(int code);
+
+static void anogs_free(void *ptr) {
+    if (ptr == nullptr) return;
+    uintptr_t u = reinterpret_cast<uintptr_t>(ptr);
+    if ((u & 0xFFFU) == 0) {
+        bool owned = false;
+        {
+            std::lock_guard<std::mutex> lk(sAnogsAllocMutex);
+            auto it = sAnogsPageAllocs.find(u);
+            if (it != sAnogsPageAllocs.end()) {
+                sAnogsPageAllocs.erase(it);
+                owned = true;
+            }
+        }
+        if (!owned) {
+            int cnt = ++sAnogsBlockedPageFreeCount;
+            if (cnt <= 16) {
+                ALOGW("HeapGuard32: Blocked foreign/unowned page free(%p) from libanogs [tid=%d, count=%d]",
+                      ptr, static_cast<int>(gettid()), cnt);
+            }
+            static __thread int tSweepCount = 0;
+            if (++tSweepCount >= 4 && gettid() != getpid() && !isCriticalGameOrMainThread()) {
+                char tname[32] = {0};
+                prctl(PR_GET_NAME, reinterpret_cast<unsigned long>(tname), 0, 0, 0);
+                if (!isJavaManagedThread(tname) && !isArtInternalDaemonThread(tname)) {
+                    ALOGW("HeapGuard32: Halting rogue libanogs page-sweep thread tid=%d (%s) cleanly",
+                          static_cast<int>(gettid()), tname[0] ? tname : "?");
+                    terminateCallingThreadCleanly(0);
+                }
+            }
+            return;
+        }
+    }
+    safe_free(ptr);
+}
+
+static void formatCallerModuleOffset(void *retAddr, char *out, size_t outSz) {
+    if (!out || outSz == 0) return;
+    void *cache = nullptr;
+    xdl_info_t info{};
+    if (retAddr && xdl_addr(retAddr, &info, &cache) && info.dli_fname) {
+        const char *baseName = strrchr(info.dli_fname, '/');
+        baseName = baseName ? baseName + 1 : info.dli_fname;
+        uintptr_t off = reinterpret_cast<uintptr_t>(retAddr) - reinterpret_cast<uintptr_t>(info.dli_fbase);
+        snprintf(out, outSz, "%s+0x%zx", baseName, static_cast<size_t>(off));
+        xdl_addr_clean(&cache);
+    } else {
+        snprintf(out, outSz, "%p", retAddr);
+    }
+}
+
 static void safe_free(void *ptr) {
     if (ptr == nullptr) return;
 
@@ -627,9 +742,11 @@ static void safe_free(void *ptr) {
         uint32_t mapbits = *reinterpret_cast<const volatile uint32_t *>(mapSlot);
         if ((mapbits & 0x1U) == 0) {
             int cnt = ++sSuppressedFreeCount;
-            if (cnt <= 32) {
-                ALOGW("HeapGuard32: SUPPRESSED unallocated jemalloc free(%p, chunk=%p, pageind=%zu, mapbits=0x%x) [tid=%d, count=%d]",
-                      ptr, reinterpret_cast<void *>(chunk), pageind, mapbits,
+            if (cnt <= 16) {
+                char caller[96] = {0};
+                formatCallerModuleOffset(__builtin_return_address(0), caller, sizeof(caller));
+                ALOGW("HeapGuard32: SUPPRESSED unallocated jemalloc free(%p, chunk=%p, pageind=%zu, mapbits=0x%x) caller=%s [tid=%d, count=%d]",
+                      ptr, reinterpret_cast<void *>(chunk), pageind, mapbits, caller,
                       static_cast<int>(gettid()), cnt);
             }
             return;
@@ -830,6 +947,11 @@ static bool checkMapsForInjectedTools() {
 
 static void safe_free(void *ptr);
 static void safe_delete_sized(void *ptr, size_t size);
+static void *anogs_malloc(size_t size);
+static void *anogs_calloc(size_t nmemb, size_t size);
+static void *anogs_realloc(void *ptr, size_t size);
+static int anogs_posix_memalign(void **memptr, size_t alignment, size_t size);
+static void anogs_free(void *ptr);
 static int safe_kill(pid_t pid, int sig);
 static int safe_tgkill(pid_t tgid, pid_t tid, int sig);
 static int safe_raise(int sig);
@@ -892,7 +1014,8 @@ static void processElfRelocTableImpl(uintptr_t baseAddr,
                                      size_t relCount,
                                      const SymT *symtab,
                                      const char *strtab,
-                                     bool hookMemoryAllocator) {
+                                     bool hookMemoryAllocator,
+                                     bool trackAnogsAllocs = false) {
     if (!rels || !symtab || !strtab) return;
     initRealLibcProcessFunctions();
     initRealLibcFsFunctions();
@@ -909,6 +1032,24 @@ static void processElfRelocTableImpl(uintptr_t baseAddr,
         void **gotSlot = reinterpret_cast<void **>(baseAddr + rels[i].r_offset);
         // 1. Scoped memory allocator guard (protects against jemalloc unallocated free aborts; never touch UE4 engine allocator)
         if (hookMemoryAllocator) {
+            if (trackAnogsAllocs) {
+                if (strcmp(symName, "malloc") == 0) {
+                    patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(anogs_malloc));
+                    continue;
+                } else if (strcmp(symName, "calloc") == 0) {
+                    patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(anogs_calloc));
+                    continue;
+                } else if (strcmp(symName, "realloc") == 0) {
+                    patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(anogs_realloc));
+                    continue;
+                } else if (strcmp(symName, "posix_memalign") == 0) {
+                    patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(anogs_posix_memalign));
+                    continue;
+                } else if (strcmp(symName, "free") == 0) {
+                    patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(anogs_free));
+                    continue;
+                }
+            }
             if (strcmp(symName, "free") == 0
                     || strncmp(symName, "_ZdlPv", 6) == 0
                     || strncmp(symName, "_ZdaPv", 6) == 0) {
@@ -1046,6 +1187,7 @@ static int hookTargetLibrariesGotCallback(struct dl_phdr_info *info, size_t /*si
     }
 
     bool isHdmpve = (strstr(name, "libhdmpve") != nullptr || strstr(name, "hdmpve") != nullptr);
+    bool isAnogs = (strstr(name, "libanogs") != nullptr);
     bool isUE4 = (strstr(name, "libUE4") != nullptr || strstr(name, "UE4") != nullptr);
     bool isGameTarget = isHdmpve
             || (strstr(name, "libanort") != nullptr)
@@ -1153,18 +1295,18 @@ static int hookTargetLibrariesGotCallback(struct dl_phdr_info *info, size_t /*si
             if (useRela && jmprelSize >= sizeof(ElfW(Rela))) {
                 processElfRelocTableImpl(info->dlpi_addr,
                                          reinterpret_cast<const ElfW(Rela) *>(jmprelAddr),
-                                         jmprelSize / sizeof(ElfW(Rela)), symtab, strtab, hookMemoryAllocator);
+                                         jmprelSize / sizeof(ElfW(Rela)), symtab, strtab, hookMemoryAllocator, isAnogs);
             } else if (!useRela && jmprelSize >= sizeof(ElfW(Rel))) {
                 processElfRelocTableImpl(info->dlpi_addr,
                                          reinterpret_cast<const ElfW(Rel) *>(jmprelAddr),
-                                         jmprelSize / sizeof(ElfW(Rel)), symtab, strtab, hookMemoryAllocator);
+                                         jmprelSize / sizeof(ElfW(Rel)), symtab, strtab, hookMemoryAllocator, isAnogs);
             }
         }
         if (rela && relaSize >= sizeof(ElfW(Rela))) {
-            processElfRelocTableImpl(info->dlpi_addr, rela, relaSize / sizeof(ElfW(Rela)), symtab, strtab, hookMemoryAllocator);
+            processElfRelocTableImpl(info->dlpi_addr, rela, relaSize / sizeof(ElfW(Rela)), symtab, strtab, hookMemoryAllocator, isAnogs);
         }
         if (rel && relSize >= sizeof(ElfW(Rel))) {
-            processElfRelocTableImpl(info->dlpi_addr, rel, relSize / sizeof(ElfW(Rel)), symtab, strtab, hookMemoryAllocator);
+            processElfRelocTableImpl(info->dlpi_addr, rel, relSize / sizeof(ElfW(Rel)), symtab, strtab, hookMemoryAllocator, isAnogs);
         }
         if (isHdmpve) {
             sHdmpveGotHooked.store(true, std::memory_order_release);
