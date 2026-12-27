@@ -27,6 +27,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.featurestic.box.FeaturesticBoxCore;
+import com.featurestic.box.FeaturesticCloudPluginLoader;
 import com.rdx.loader.R;
 import com.rdx.loader.sdk.FeaturesticSdkHelper;
 import com.rdx.loader.sdk.FileCopyTask;
@@ -51,6 +52,7 @@ public class TrialMainActivity extends Activity {
     private TextView btnImportObb;
     private TextView btnClearSo;
     private TextView btnUploadSo;
+    private TextView btnClearLogins;
     private TextView btnStartGame;
     private ProgressBar progressBar;
 
@@ -184,7 +186,7 @@ public class TrialMainActivity extends Activity {
         soRow.setOrientation(LinearLayout.HORIZONTAL);
         soRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView soLabel = makeLabel("Plugin .so", "#A78BFA");
-        tvSoStatus = makeBadge("Not uploaded", "#2D2114", "#FBBF24");
+        tvSoStatus = makeBadge("None (Optional)", "#1E293B", "#94A3B8");
         btnClearSo = makeCrossButton();
         btnClearSo.setVisibility(View.GONE);
         soRow.addView(soLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -241,17 +243,31 @@ public class TrialMainActivity extends Activity {
         progressBar.setLayoutParams(pLp);
         bottomDock.addView(progressBar);
 
-        btnUploadSo = makeAppleButton("Upload Your .so", "#2C2C2E", "#38BDF8", () -> {
+        LinearLayout actionRow = new LinearLayout(this);
+        actionRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(50));
+        uLp.bottomMargin = dp(8);
+        actionRow.setLayoutParams(uLp);
+
+        btnUploadSo = makeAppleButton("Upload .so", "#2C2C2E", "#38BDF8", () -> {
             Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             pick.addCategory(Intent.CATEGORY_OPENABLE);
             pick.setType("*/*");
             startActivityForResult(pick, REQ_PICK_SO);
         });
-        LinearLayout.LayoutParams uLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(50));
-        uLp.bottomMargin = dp(8);
-        btnUploadSo.setLayoutParams(uLp);
-        bottomDock.addView(btnUploadSo);
+        LinearLayout.LayoutParams upLp = new LinearLayout.LayoutParams(0, dp(50), 1f);
+        upLp.rightMargin = dp(6);
+        btnUploadSo.setLayoutParams(upLp);
+
+        btnClearLogins = makeAppleButton("Clear Logins Only", "#3A1C1E", "#FF6B6B", this::onClearLoginsClicked);
+        LinearLayout.LayoutParams clLp = new LinearLayout.LayoutParams(0, dp(50), 1f);
+        clLp.leftMargin = dp(6);
+        btnClearLogins.setLayoutParams(clLp);
+
+        actionRow.addView(btnUploadSo);
+        actionRow.addView(btnClearLogins);
+        bottomDock.addView(actionRow);
 
         btnStartGame = makeAppleButton("Start Game", "#0A84FF", "#FFFFFF", this::onStartGameClicked);
         btnStartGame.setLayoutParams(new LinearLayout.LayoutParams(
@@ -277,8 +293,16 @@ public class TrialMainActivity extends Activity {
 
     private void applyBoxPlugin(String ramUrl) {
         try {
-            FeaturesticBoxCore.get().setInMemoryPluginUrl(ramUrl, "");
-            FeaturesticBoxCore.get().setCloudPluginUrl(ramUrl);
+            String clean = ramUrl != null ? ramUrl.trim() : "";
+            FeaturesticBoxCore.get().setInMemoryPluginUrl(clean, "");
+            FeaturesticBoxCore.get().setCloudPluginUrl(clean);
+            if (clean.isEmpty()) {
+                java.io.File stale = FeaturesticCloudPluginLoader.getInstalledPluginFile(this);
+                if (stale != null && stale.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    stale.delete();
+                }
+            }
         } catch (Throwable ignored) {}
     }
 
@@ -286,21 +310,38 @@ public class TrialMainActivity extends Activity {
         tvSoStatus.setText(String.format("%s (%.2f MB)", name, mb));
         styleBadge(tvSoStatus, "#143322", "#30D158");
         btnClearSo.setVisibility(View.VISIBLE);
-        btnUploadSo.setText("Change .so (" + name + ")");
+        btnUploadSo.setText("Change .so");
     }
 
     private void clearSavedSo() {
         LocalSoRamServer.clearSaved(this);
         mRamSoUrl = "";
-        try {
-            FeaturesticBoxCore.get().setInMemoryPluginUrl("", "");
-            FeaturesticBoxCore.get().setCloudPluginUrl("");
-        } catch (Throwable ignored) {}
-        tvSoStatus.setText("Not uploaded");
-        styleBadge(tvSoStatus, "#2D2114", "#FBBF24");
+        applyBoxPlugin("");
+        tvSoStatus.setText("None (Optional)");
+        styleBadge(tvSoStatus, "#1E293B", "#94A3B8");
         btnClearSo.setVisibility(View.GONE);
-        btnUploadSo.setText("Upload Your .so");
-        Toast.makeText(this, "Saved .so removed", Toast.LENGTH_SHORT).show();
+        btnUploadSo.setText("Upload .so");
+        Toast.makeText(this, "Plugin .so removed (no-plugin launch ready)", Toast.LENGTH_SHORT).show();
+    }
+
+    private void onClearLoginsClicked() {
+        if (isCopyingObb) return;
+        setObbLoadingUi(true, "Clearing Logins...", true, 0);
+        new Thread(() -> {
+            boolean ok = false;
+            try {
+                FeaturesticBoxCore.get().ensureInitialized(getApplicationContext());
+                ok = FeaturesticBoxCore.get().resetGuestAccountKeepResources(TARGET_PKG, 0, false);
+                FeaturesticBoxCore.get().clearWebLoginSessions(TARGET_PKG, 0);
+            } catch (Throwable ignored) {}
+            final boolean finalOk = ok;
+            runOnUiThread(() -> {
+                setObbLoadingUi(false, "Start Game", true, 0);
+                Toast.makeText(this,
+                        finalOk ? "Logins cleared (OBB & Paks kept)" : "Login cleanup attempted (restart if needed)",
+                        Toast.LENGTH_SHORT).show();
+            });
+        }, "Featurestic-Clear-Logins").start();
     }
 
     private void fetchShieldSdkConfig() {
@@ -337,10 +378,6 @@ public class TrialMainActivity extends Activity {
 
     private void onStartGameClicked() {
         if (isCopyingObb) return;
-        if (mRamSoUrl.isEmpty()) {
-            Toast.makeText(this, "Please upload your .so first", Toast.LENGTH_SHORT).show();
-            return;
-        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
             startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
                     Uri.parse("package:" + getPackageName())));

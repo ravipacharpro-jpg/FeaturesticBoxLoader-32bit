@@ -38,29 +38,30 @@ public final class GuestAccountManager {
             // 2. Stop running game process in that slot
             FeaturesticBoxCore.get().stopPackage(packageName, slot);
 
-            // 3. Remove only auth/guest session files in internal dataDir (keep databases/Paks/OBBs intact)
+            // 3. Remove only auth/guest/IMSDK login files in internal dataDir (keep game data/Paks/OBBs intact)
             File internalData = BEnvironment.getDataDir(packageName, slot);
             if (internalData != null && internalData.isDirectory()) {
                 FileUtils.deleteDir(new File(internalData, "shared_prefs"));
                 FileUtils.deleteDir(new File(internalData, "app_webview"));
                 FileUtils.deleteDir(new File(internalData, "app_textures"));
+                FileUtils.deleteDir(new File(internalData, "no_backup"));
                 File filesDir = new File(internalData, "files");
                 if (filesDir.isDirectory()) {
-                    String[] guestAuthFiles = new String[]{
-                            "itop_login.txt",
-                            "login-identifier.txt",
-                            "vmpcloudconfig.json",
-                            "gcloud_config.json",
-                            "JWT_TOKEN"
-                    };
-                    for (String fName : guestAuthFiles) {
-                        File f = new File(filesDir, fName);
-                        if (f.isFile()) f.delete();
-                    }
+                    cleanInternalAuthDir(filesDir, false);
+                }
+                File dbDir = new File(internalData, "databases");
+                if (dbDir.isDirectory()) {
+                    cleanInternalAuthDir(dbDir, false);
                 }
             }
 
-            // 4. Clean external UE4/Unity guest login token files without touching Paks or OBB
+            // 3b. Clear saved WebView / OAuth login cookies & sessions
+            try {
+                FeaturesticBoxCore.get().clearWebLoginSessions(packageName, slot);
+            } catch (Throwable ignored) {
+            }
+
+            // 4. Clean external UE4/Unity guest login token files without touching Paks, Movies, UpdateInfo, or OBB
             File extData = BEnvironment.getExternalUserAppDataDir(slot, packageName);
             if (extData != null && extData.isDirectory()) {
                 deleteGuestTokenFilesOnly(extData, 0);
@@ -80,6 +81,42 @@ public final class GuestAccountManager {
         }
     }
 
+    private static boolean isAuthName(String lower) {
+        return lower.contains("imsdk")
+                || lower.contains("itop")
+                || lower.contains("msdk")
+                || lower.contains("gcloud")
+                || lower.contains("mmkv")
+                || lower.contains("guest")
+                || lower.contains("login")
+                || lower.contains("openid")
+                || lower.contains("open_id")
+                || lower.contains("token")
+                || lower.contains("uuid")
+                || lower.startsWith("im_")
+                || lower.equals("vmpcloudconfig.json")
+                || lower.equals("jwt_token");
+    }
+
+    private static void cleanInternalAuthDir(File dir, boolean wipeAllInSubdir) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File c : children) {
+            if (c == null) continue;
+            String lower = c.getName().toLowerCase(java.util.Locale.US);
+            if (c.isDirectory()) {
+                if (wipeAllInSubdir || lower.equals("itop") || lower.equals("imsdk")
+                        || lower.equals("msdk") || lower.equals("mmkv") || lower.equals("gcloud")) {
+                    FileUtils.deleteDir(c);
+                }
+            } else if (wipeAllInSubdir || isAuthName(lower)) {
+                //noinspection ResultOfMethodCallIgnored
+                c.delete();
+            }
+        }
+    }
+
     private static void deleteGuestTokenFilesOnly(File dir, int depth) {
         if (dir == null || !dir.isDirectory() || depth > 6) return;
         File[] children = dir.listFiles();
@@ -87,16 +124,29 @@ public final class GuestAccountManager {
         for (File c : children) {
             if (c == null) continue;
             String name = c.getName();
-            if ("Paks".equalsIgnoreCase(name) || "Movies".equalsIgnoreCase(name)) {
-                continue; // Never touch game resource packs!
+            String lower = name.toLowerCase(java.util.Locale.US);
+            if (lower.equals("paks") || lower.equals("movies")
+                    || lower.equals("updateinfo") || lower.startsWith("puffereifs")
+                    || lower.startsWith("puffertmp")) {
+                continue; // Never touch game resource packs or downloaded update caches!
             }
             if (c.isDirectory()) {
-                deleteGuestTokenFilesOnly(c, depth + 1);
+                if (lower.equals("itop") || lower.equals("imsdk")) {
+                    FileUtils.deleteDir(c);
+                } else {
+                    deleteGuestTokenFilesOnly(c, depth + 1);
+                }
             } else {
-                String lower = name.toLowerCase(java.util.Locale.US);
-                if (lower.equals("itop_login.txt")
+                boolean isGuestFile = lower.equals("itop_login.txt")
                         || lower.equals("device_id.xml")
-                        || lower.equals("guest_info.json")) {
+                        || lower.equals("guest_info.json")
+                        || lower.equals("counterdata.txt")
+                        || lower.equals("nickname.txt")
+                        || lower.startsWith("newuserfirstinlobby_")
+                        || (lower.endsWith(".sav") && (lower.contains("itop") || lower.contains("imsdk")
+                        || lower.contains("login") || lower.contains("guest")));
+                if (isGuestFile) {
+                    //noinspection ResultOfMethodCallIgnored
                     c.delete();
                 }
             }
