@@ -28,7 +28,12 @@ static bool isQemuOrVirtualProp(const char *name) {
             || strstr(name, "androVM") != nullptr
             || strstr(name, "nox") != nullptr
             || strstr(name, "ttVM") != nullptr
-            || strstr(name, "genymotion") != nullptr) {
+            || strstr(name, "genymotion") != nullptr
+            || strstr(name, "ro.kernel.") != nullptr
+            || strstr(name, "init.svc.qemu") != nullptr
+            || strcmp(name, "persist.sys.emulator") == 0
+            || strcmp(name, "debug.parallax.virtual_env") == 0
+            || strcmp(name, "debug.featurestic.virtual_env") == 0) {
         return true;
     }
     return false;

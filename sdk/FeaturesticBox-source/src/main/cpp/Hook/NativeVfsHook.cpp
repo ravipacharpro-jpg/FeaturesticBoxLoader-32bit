@@ -14,6 +14,7 @@
 #include <pthread.h>
 #include <cstdarg>
 #include <cstring>
+#include <strings.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cerrno>
@@ -151,6 +152,32 @@ static inline bool isProcStat(const char *path) {
     return isProcSelfOrPid(path, "stat");
 }
 
+// Anti-cheat enumerates /proc/self/task/<tid>/comm to find helper threads.
+// Route any thread of our own process to the same sanitized view.
+static bool isProcTaskFile(const char *path, const char *suffix) {
+    if (!path || !suffix) return false;
+    const char *p = path;
+    if (strncmp(p, "/proc/self/task/", 16) == 0) p += 16;
+    else if (strncmp(p, "/proc/", 6) == 0) {
+        const char *q = p + 6;
+        while (*q >= '0' && *q <= '9') q++;
+        if (q == p + 6 || strncmp(q, "/task/", 6) != 0) return false;
+        pid_t pid = atoi(p + 6);
+        if (pid != getpid()) return false;
+        p = q + 6;
+    } else return false;
+    while (*p >= '0' && *p <= '9') p++;
+    return *p == '/' && strcmp(p + 1, suffix) == 0;
+}
+
+static inline bool isProcTaskComm(const char *path) {
+    return isProcTaskFile(path, "comm");
+}
+
+static inline bool isProcTaskStatus(const char *path) {
+    return isProcTaskFile(path, "status");
+}
+
 #if defined(__aarch64__)
 static inline long raw_real_syscall(long number, long a0 = 0, long a1 = 0, long a2 = 0, long a3 = 0, long a4 = 0, long a5 = 0x5afe5afe) {
     register long x8 __asm__("x8") = number;
@@ -268,9 +295,15 @@ static inline bool isProcNetTcp(const char *path) {
     return false;
 }
 
+static inline bool isProcCpuInfo(const char *path) {
+    if (!path) return false;
+    return strcmp(path, "/proc/cpuinfo") == 0 || isProcSelfOrPid(path, "cpuinfo");
+}
+
 static inline bool isProcMounts(const char *path) {
     if (!path) return false;
-    if (strcmp(path, "/proc/mounts") == 0 || isProcSelfOrPid(path, "mounts")) {
+    if (strcmp(path, "/proc/mounts") == 0 || strcmp(path, "/proc/mountinfo") == 0
+            || isProcSelfOrPid(path, "mounts") || isProcSelfOrPid(path, "mountinfo")) {
         return true;
     }
     return false;
@@ -330,6 +363,31 @@ static bool shouldFilterMapsLine(const char *line) {
     if (strstr(line, "termux") != nullptr) return true;
     if (strstr(line, "FeaturesticBox") != nullptr) return true;
     if (strstr(line, "featurestic") != nullptr) return true;
+    if (strstr(line, "com.vcore") != nullptr) return true;
+    if (strstr(line, "niunaijun") != nullptr) return true;
+    if (strstr(line, "blackbox") != nullptr) return true;
+    if (strstr(line, "virtualapp") != nullptr) return true;
+    if (strstr(line, "libsubstrate") != nullptr) return true;
+    if (strstr(line, "libepic") != nullptr) return true;
+    if (strstr(line, "libpine") != nullptr) return true;
+    if (strstr(line, "libxhook") != nullptr) return true;
+    if (strstr(line, "libwhale") != nullptr) return true;
+    if (strstr(line, "libbhook") != nullptr) return true;
+    if (strstr(line, "libfrida") != nullptr) return true;
+    if (strstr(line, "frida-agent") != nullptr) return true;
+    if (strstr(line, "gum-js-loop") != nullptr) return true;
+    if (strstr(line, "rate-catcher") != nullptr) return true;
+    if (strstr(line, "v_maps") != nullptr) return true;
+    if (strstr(line, "v_cmdline") != nullptr) return true;
+    if (strstr(line, "v_status") != nullptr) return true;
+    if (strstr(line, "v_mounts") != nullptr) return true;
+    if (strstr(line, "v_environ") != nullptr) return true;
+    if (strstr(line, "v_cpuinfo") != nullptr) return true;
+    if (strstr(line, "v_netunix") != nullptr) return true;
+    if (strstr(line, "memfd:v_") != nullptr) return true;
+    if (strstr(line, "jit-cache") != nullptr) return true;
+    if (strstr(line, "dalvik-main") != nullptr) return false;
+    if (strstr(line, "anon:dalvik") != nullptr) return false;
     return false;
 }
 
@@ -377,37 +435,24 @@ static int createVirtualProcMapsFd() {
                 }
 
                 if (!shouldFilterMapsLine(lineBuf)) {
-                    // Rewrite container virtual path to make it look native
-                    char *sub = strstr(lineBuf, "/com.featurestic.loader/virtual");
-                    if (sub != nullptr) {
-                        char rewritten[2048];
-                        char *pathStart = strchr(lineBuf, '/');
-                        if (pathStart && pathStart <= sub) {
-                            const char *virtAfter = sub + strlen("/com.featurestic.loader/virtual");
-                            size_t headLen = pathStart - lineBuf;
-                            memcpy(rewritten, lineBuf, headLen);
-                            size_t restLen = strlen(virtAfter);
-                            if (headLen + restLen < sizeof(rewritten)) {
-                                memcpy(rewritten + headLen, virtAfter, restLen + 1);
-                                write(outFd, rewritten, strlen(rewritten));
-                            } else {
-                                write(outFd, lineBuf, linePos);
+                    // Rewrite container virtual path / loader pkg name to make it look native
+                    std::string lineStr(lineBuf);
+                    for (const char *loaderPkg : {"com.featurestic.boxloader", "com.featurestic.loader"}) {
+                        std::string vMarker = std::string("/") + loaderPkg + "/virtual";
+                        size_t vPos = lineStr.find(vMarker);
+                        if (vPos != std::string::npos) {
+                            size_t slashPos = lineStr.find('/');
+                            if (slashPos != std::string::npos && slashPos <= vPos) {
+                                lineStr = lineStr.substr(0, slashPos) + lineStr.substr(vPos + vMarker.length());
                             }
-                        } else {
-                            write(outFd, lineBuf, linePos);
                         }
-                    } else if (strstr(lineBuf, "com.featurestic.loader") != nullptr) {
-                        // Replace loader package name with target package name
-                        std::string lineStr(lineBuf);
-                        size_t pos = 0;
-                        while ((pos = lineStr.find("com.featurestic.loader", pos)) != std::string::npos) {
-                            lineStr.replace(pos, strlen("com.featurestic.loader"), currentTargetPkg);
-                            pos += currentTargetPkg.length();
+                        size_t pPos = 0;
+                        while ((pPos = lineStr.find(loaderPkg, pPos)) != std::string::npos) {
+                            lineStr.replace(pPos, strlen(loaderPkg), currentTargetPkg);
+                            pPos += currentTargetPkg.length();
                         }
-                        write(outFd, lineStr.c_str(), lineStr.length());
-                    } else {
-                        write(outFd, lineBuf, linePos);
                     }
+                    write(outFd, lineStr.c_str(), lineStr.length());
                 }
                 linePos = 0;
             }
@@ -577,6 +622,56 @@ static int createVirtualProcNetTcpFd() {
     return outFd;
 }
 
+static bool isVirtualCpuLine(const char *line) {
+    if (!line) return false;
+    return strcasestr(line, "qemu") != nullptr
+        || strcasestr(line, "goldfish") != nullptr
+        || strcasestr(line, "ranchu") != nullptr
+        || strcasestr(line, "virtio") != nullptr
+        || strcasestr(line, "vmware") != nullptr
+        || strcasestr(line, "hypervisor") != nullptr
+        || strcasestr(line, "virtualbox") != nullptr;
+}
+
+static int createVirtualProcCpuInfoFd() {
+    if (sInVfsBypass) return -1;
+    sInVfsBypass = true;
+    int realFd = raw_openat(AT_FDCWD, "/proc/cpuinfo", O_RDONLY | O_CLOEXEC);
+    if (realFd < 0) {
+        sInVfsBypass = false;
+        return -1;
+    }
+    int outFd = createAnonymousMemFd("v_cpuinfo");
+    if (outFd < 0) {
+        close(realFd);
+        sInVfsBypass = false;
+        return -1;
+    }
+    char inBuf[4096];
+    char lineBuf[1024];
+    size_t linePos = 0;
+    ssize_t bytesRead = 0;
+    while ((bytesRead = read(realFd, inBuf, sizeof(inBuf))) > 0) {
+        for (ssize_t i = 0; i < bytesRead; ++i) {
+            char c = inBuf[i];
+            if (linePos < sizeof(lineBuf) - 1) lineBuf[linePos++] = c;
+            if (c == '\n') {
+                lineBuf[linePos] = '\0';
+                if (!isVirtualCpuLine(lineBuf)) write(outFd, lineBuf, linePos);
+                linePos = 0;
+            }
+        }
+    }
+    if (linePos > 0) {
+        lineBuf[linePos] = '\0';
+        if (!isVirtualCpuLine(lineBuf)) write(outFd, lineBuf, linePos);
+    }
+    close(realFd);
+    lseek(outFd, 0, SEEK_SET);
+    sInVfsBypass = false;
+    return outFd;
+}
+
 static int createVirtualProcMountsFd() {
     if (sInVfsBypass) return -1;
     sInVfsBypass = true;
@@ -726,10 +821,10 @@ static int safe_openat(int dirfd, const char *pathname, int flags, ...) {
     } else if (isProcCmdline(pathname)) {
         int fd = createVirtualProcCmdlineFd();
         if (fd >= 0) return fd;
-    } else if (isProcStatus(pathname)) {
+    } else if (isProcStatus(pathname) || isProcTaskStatus(pathname)) {
         int fd = createVirtualProcStatusFd();
         if (fd >= 0) return fd;
-    } else if (isProcComm(pathname)) {
+    } else if (isProcComm(pathname) || isProcTaskComm(pathname)) {
         int fd = createVirtualProcCommFd();
         if (fd >= 0) return fd;
     } else if (isProcStat(pathname)) {
@@ -737,6 +832,9 @@ static int safe_openat(int dirfd, const char *pathname, int flags, ...) {
         if (fd >= 0) return fd;
     } else if (isProcNetTcp(pathname)) {
         int fd = createVirtualProcNetTcpFd();
+        if (fd >= 0) return fd;
+    } else if (isProcCpuInfo(pathname)) {
+        int fd = createVirtualProcCpuInfoFd();
         if (fd >= 0) return fd;
     } else if (isProcMounts(pathname)) {
         int fd = createVirtualProcMountsFd();
@@ -777,10 +875,10 @@ static int safe_openat64(int dirfd, const char *pathname, int flags, ...) {
     } else if (isProcCmdline(pathname)) {
         int fd = createVirtualProcCmdlineFd();
         if (fd >= 0) return fd;
-    } else if (isProcStatus(pathname)) {
+    } else if (isProcStatus(pathname) || isProcTaskStatus(pathname)) {
         int fd = createVirtualProcStatusFd();
         if (fd >= 0) return fd;
-    } else if (isProcComm(pathname)) {
+    } else if (isProcComm(pathname) || isProcTaskComm(pathname)) {
         int fd = createVirtualProcCommFd();
         if (fd >= 0) return fd;
     } else if (isProcStat(pathname)) {
@@ -788,6 +886,9 @@ static int safe_openat64(int dirfd, const char *pathname, int flags, ...) {
         if (fd >= 0) return fd;
     } else if (isProcNetTcp(pathname)) {
         int fd = createVirtualProcNetTcpFd();
+        if (fd >= 0) return fd;
+    } else if (isProcCpuInfo(pathname)) {
+        int fd = createVirtualProcCpuInfoFd();
         if (fd >= 0) return fd;
     } else if (isProcMounts(pathname)) {
         int fd = createVirtualProcMountsFd();
@@ -828,10 +929,10 @@ static int safe_open(const char *pathname, int flags, ...) {
     } else if (isProcCmdline(pathname)) {
         int fd = createVirtualProcCmdlineFd();
         if (fd >= 0) return fd;
-    } else if (isProcStatus(pathname)) {
+    } else if (isProcStatus(pathname) || isProcTaskStatus(pathname)) {
         int fd = createVirtualProcStatusFd();
         if (fd >= 0) return fd;
-    } else if (isProcComm(pathname)) {
+    } else if (isProcComm(pathname) || isProcTaskComm(pathname)) {
         int fd = createVirtualProcCommFd();
         if (fd >= 0) return fd;
     } else if (isProcStat(pathname)) {
@@ -839,6 +940,9 @@ static int safe_open(const char *pathname, int flags, ...) {
         if (fd >= 0) return fd;
     } else if (isProcNetTcp(pathname)) {
         int fd = createVirtualProcNetTcpFd();
+        if (fd >= 0) return fd;
+    } else if (isProcCpuInfo(pathname)) {
+        int fd = createVirtualProcCpuInfoFd();
         if (fd >= 0) return fd;
     } else if (isProcMounts(pathname)) {
         int fd = createVirtualProcMountsFd();
@@ -864,8 +968,9 @@ static int safe_faccessat(int dirfd, const char *pathname, int mode, int flags) 
         return -1;
     }
     if (isProcMaps(pathname) || isProcCmdline(pathname) || isProcStatus(pathname)
-            || isProcComm(pathname) || isProcStat(pathname) || isProcNetTcp(pathname) || isProcMounts(pathname)
-            || isProcEnviron(pathname) || isProcNetUnix(pathname)) {
+            || isProcTaskStatus(pathname) || isProcComm(pathname) || isProcTaskComm(pathname)
+            || isProcStat(pathname) || isProcNetTcp(pathname) || isProcCpuInfo(pathname)
+            || isProcMounts(pathname) || isProcEnviron(pathname) || isProcNetUnix(pathname)) {
         if ((mode & W_OK) != 0) {
             errno = EACCES;
             return -1;
@@ -885,8 +990,9 @@ static int safe_access(const char *pathname, int mode) {
         return -1;
     }
     if (isProcMaps(pathname) || isProcCmdline(pathname) || isProcStatus(pathname)
-            || isProcComm(pathname) || isProcStat(pathname) || isProcNetTcp(pathname) || isProcMounts(pathname)
-            || isProcEnviron(pathname) || isProcNetUnix(pathname)) {
+            || isProcTaskStatus(pathname) || isProcComm(pathname) || isProcTaskComm(pathname)
+            || isProcStat(pathname) || isProcNetTcp(pathname) || isProcCpuInfo(pathname)
+            || isProcMounts(pathname) || isProcEnviron(pathname) || isProcNetUnix(pathname)) {
         if ((mode & W_OK) != 0) {
             errno = EACCES;
             return -1;
@@ -905,7 +1011,8 @@ static int safe_fstatat(int dirfd, const char *pathname, struct stat *buf, int f
         errno = ENOENT;
         return -1;
     }
-    if (isProcMaps(pathname) || isProcStatus(pathname) || isProcStat(pathname) || isProcMounts(pathname)
+    if (isProcMaps(pathname) || isProcStatus(pathname) || isProcTaskStatus(pathname)
+            || isProcStat(pathname) || isProcCpuInfo(pathname) || isProcMounts(pathname)
             || isProcEnviron(pathname) || isProcNetUnix(pathname)) {
         if (buf) {
             memset(buf, 0, sizeof(struct stat));
@@ -931,7 +1038,7 @@ static int safe_fstatat(int dirfd, const char *pathname, struct stat *buf, int f
         }
         return 0;
     }
-    if (isProcComm(pathname)) {
+    if (isProcComm(pathname) || isProcTaskComm(pathname)) {
         if (buf) {
             memset(buf, 0, sizeof(struct stat));
             buf->st_mode = S_IFREG | 0444;
@@ -987,9 +1094,10 @@ static int safe_statx(int dirfd, const char *pathname, int flags, unsigned int m
         errno = ENOENT;
         return -1;
     }
-    if (isProcMaps(pathname) || isProcStatus(pathname) || isProcStat(pathname) || isProcMounts(pathname)
+    if (isProcMaps(pathname) || isProcStatus(pathname) || isProcTaskStatus(pathname)
+            || isProcStat(pathname) || isProcCpuInfo(pathname) || isProcMounts(pathname)
             || isProcNetTcp(pathname) || isProcCmdline(pathname) || isProcComm(pathname)
-            || isProcEnviron(pathname) || isProcNetUnix(pathname)) {
+            || isProcTaskComm(pathname) || isProcEnviron(pathname) || isProcNetUnix(pathname)) {
         if (statxbuf) {
             memset(statxbuf, 0, 256);
         }
@@ -997,6 +1105,30 @@ static int safe_statx(int dirfd, const char *pathname, int flags, unsigned int m
     }
     const char *redirected = IO::redirectPath(pathname);
     return sOrigStatx ? sOrigStatx(dirfd, redirected ? redirected : pathname, flags, mask, statxbuf) : -1;
+}
+
+static bool isVirtualFdTarget(const char *value) {
+    if (value == nullptr) return false;
+    static const char *kMarkers[] = {
+        "v_maps", "v_cmdline", "v_status", "v_comm", "v_mounts", "v_environ",
+        "v_netunix", "v_cpuinfo", "memfd:v_", "memfd:px_", "Featurestic",
+        "featurestic", "com.featurestic", "parallax", "com.parallax"
+    };
+    for (const char *m : kMarkers) {
+        if (strstr(value, m) != nullptr) return true;
+    }
+    return false;
+}
+
+static ssize_t sanitizeFdLinkTarget(ssize_t n, char *buf, size_t bufsiz) {
+    if (n <= 0 || buf == nullptr || n >= static_cast<ssize_t>(bufsiz)) return n;
+    buf[n] = '\0';
+    if (!isVirtualFdTarget(buf)) return n;
+    const char *fake = "/dev/null";
+    size_t len = strlen(fake);
+    if (len > bufsiz) len = bufsiz;
+    memcpy(buf, fake, len);
+    return static_cast<ssize_t>(len);
 }
 
 static ssize_t safe_readlinkat(int dirfd, const char *pathname, char *buf, size_t bufsiz) {
@@ -1017,7 +1149,8 @@ static ssize_t safe_readlinkat(int dirfd, const char *pathname, char *buf, size_
         return static_cast<ssize_t>(len);
     }
     const char *redirected = IO::redirectPath(pathname);
-    return sOrigReadlinkat ? sOrigReadlinkat(dirfd, redirected ? redirected : pathname, buf, bufsiz) : -1;
+    ssize_t result = sOrigReadlinkat ? sOrigReadlinkat(dirfd, redirected ? redirected : pathname, buf, bufsiz) : -1;
+    return sanitizeFdLinkTarget(result, buf, bufsiz);
 }
 
 static ssize_t safe_readlink(const char *pathname, char *buf, size_t bufsiz) {
@@ -1038,7 +1171,8 @@ static ssize_t safe_readlink(const char *pathname, char *buf, size_t bufsiz) {
         return static_cast<ssize_t>(len);
     }
     const char *redirected = IO::redirectPath(pathname);
-    return sOrigReadlink ? sOrigReadlink(redirected ? redirected : pathname, buf, bufsiz) : -1;
+    ssize_t result = sOrigReadlink ? sOrigReadlink(redirected ? redirected : pathname, buf, bufsiz) : -1;
+    return sanitizeFdLinkTarget(result, buf, bufsiz);
 }
 
 static bool isCriticalGameOrMainThreadHelper() {
@@ -1078,12 +1212,6 @@ static bool isCriticalGameOrMainThreadHelper() {
 }
 
 static long safe_syscall(long number, long arg1, long arg2, long arg3, long arg4, long arg5, long arg6) {
-    // STEP 1 A/B TEST: pass signal/exit/prctl/ptrace syscalls straight to kernel
-    if (number == 93 || number == 94 || number == 129 || number == 130 ||
-        number == 131 || number == 132 || number == 134 || number == 135 ||
-        number == 167 || number == 117) {
-        return sOrigSyscall ? sOrigSyscall(number, arg1, arg2, arg3, arg4, arg5, arg6) : -1;
-    }
     switch (number) {
         case 56: // __NR_openat
             return safe_openat(static_cast<int>(arg1), reinterpret_cast<const char *>(arg2), static_cast<int>(arg3), static_cast<mode_t>(arg4));
@@ -1359,8 +1487,6 @@ static void seccompSigsysHandler(int sig, siginfo_t *info, void *ucontext) {
 }
 
 static bool installSeccompVfsFilter() {
-    // STEP 1 A/B TEST: disable SECCOMP-BPF signal guard
-    return false;
     static std::atomic<bool> sInstalled{false};
     if (sInstalled.exchange(true)) return true;
 

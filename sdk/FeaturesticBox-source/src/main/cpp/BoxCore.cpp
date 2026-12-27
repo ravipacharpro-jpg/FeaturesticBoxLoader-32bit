@@ -12,6 +12,7 @@
 #include <Hook/LinuxHook.h>
 #include <Hook/And64InlineHook/And64InlineHook.hpp>
 #include "Hook/NativeVfsHook.h"
+#include "VmDetectionBypass.h"
 #include "SandHook/xdl.h"
 #include "SdkIdentityGuard.h"
 #include <algorithm>
@@ -1028,8 +1029,20 @@ static int patchAnogsCrashFixerCallback(struct dl_phdr_info *info, size_t /*size
     (void)sActiveTargetPkg;
     std::vector<uintptr_t> offsets;
 
+    // Byte-signature discovery from MundoCore.cpp for BGMI 4.7.0 libanogs traps
+    static const uint8_t kSig1[] = {0xff,0x83,0x01,0xd1,0xfd,0x7b,0x02,0xa9,0xf7,0x1b,0x00,0xf9,0xf6,0x57,0x04,0xa9,0xf4,0x4f,0x05,0xa9,0xfd,0x83,0x00,0x91,0xb7,0x1a,0x00,0xb0,0x69,0x3f,0x98,0x52};
+    static const uint8_t kSig2[] = {0xff,0x03,0x01,0xd1,0xfd,0x7b,0x03,0xa9,0xfd,0xc3,0x00,0x91,0xa0,0x83,0x1f,0xf8,0xa1,0x03,0x1f,0xf8,0xa0,0x83,0x35,0xff,0x8a,0x10,0x35,0xff,0x8a,0x80,0x35,0xff,0x8e,0x00,0xf0,0x0f,0x9e,0x00,0x30,0x8a,0xae,0x10,0xb0,0x0f,0x99,0xbe,0x7f,0xf9,0x97};
+    static const uint8_t kSig3[] = {0xb1,0x9b,0x05,0x94,0x0e,0x00,0x00,0x14,0x68,0xd0,0x9b,0x52,0x68,0x63,0xa8,0x72};
+    static const uint8_t kSig4[] = {0xff,0x43,0x03,0xd1,0xfd,0x7b,0x0c,0xa9,0xfd,0x03,0x03,0x91,0x48,0xd0,0x3b,0xd5,0x08,0x15,0x40,0xf9,0xa8,0x83,0x1f,0xf8,0xe0,0x02,0xf0,0x09,0xe1,0x57,0x00,0xb9};
+    static const uint8_t kSig5[] = {0xff,0x03,0x01,0xd1,0xfd,0x7b,0x03,0xa9,0xfd,0xc3,0x00,0x91,0x28,0x00,0x80,0x52,0x29,0x00,0x80,0x52,0xa0,0x83,0x1f,0xf8};
+    struct TrapSig { const uint8_t *bytes; size_t len; };
+    static const TrapSig kKnownTrapSig[] = {
+        {kSig1, sizeof(kSig1)}, {kSig2, sizeof(kSig2)}, {kSig3, sizeof(kSig3)},
+        {kSig4, sizeof(kSig4)}, {kSig5, sizeof(kSig5)},
+    };
+
     // Accurate ARM64 auto-discovery in executable PT_LOAD segments:
-    // 1) MOVZ W8, #0..15 ... BR X8 crash traps (e.g. sub_2191B0, sub_3B6E90)
+    // 1) Known byte signatures + MOVZ W8, #0..15 ... BR X8 crash traps (e.g. sub_2191B0, sub_3B6E90)
     // 2) Adjacent small BL wrapper immediately preceding a BR X8 trap (e.g. sub_3B6E2C usleep wrapper)
     if (info->dlpi_phdr) {
         for (Elf64_Half i = 0; i < info->dlpi_phnum; ++i) {
@@ -1039,6 +1052,16 @@ static int patchAnogsCrashFixerCallback(struct dl_phdr_info *info, size_t /*size
             uintptr_t segEnd = segStart + ph.p_memsz;
             const uint32_t *insns = reinterpret_cast<const uint32_t *>(segStart);
             size_t count = (segEnd - segStart) / sizeof(uint32_t);
+            const uint8_t *bytes = reinterpret_cast<const uint8_t *>(segStart);
+            size_t byteCount = static_cast<size_t>(segEnd - segStart);
+            for (size_t off = 0; off < byteCount; off += 4) {
+                for (const auto &sig : kKnownTrapSig) {
+                    if (off + sig.len <= byteCount && memcmp(bytes + off, sig.bytes, sig.len) == 0) {
+                        addUniqueOffset(offsets, off, 24);
+                        break;
+                    }
+                }
+            }
             for (size_t idx = 8; idx + 1 < count; ++idx) {
                 if (insns[idx] != kArm64BrX8Insn) continue;
                 bool hasSmallMovW8 = false;
@@ -1199,13 +1222,11 @@ static void tryHookTargetLibrariesGot() {
 #if defined(__aarch64__)
     dl_iterate_phdr(patchAnogsCrashFixerCallback, nullptr);
 #endif
-    // STEP 1 A/B TEST: keep GOT hooks (safe_free/sigaction/kill/tgkill) disabled
-    return;
     dl_iterate_phdr(hookTargetLibrariesGotCallback, nullptr);
 }
 
 static void *targetLibsGotWatcherThreadMain(void * /*arg*/) {
-    prctl(PR_SET_NAME, reinterpret_cast<unsigned long>("target:gotguard"), 0, 0, 0);
+    prctl(PR_SET_NAME, reinterpret_cast<unsigned long>("ue4_worker"), 0, 0, 0);
     applyDefensiveProcessHardening();
     // Initial ultra-fast scan: every 25ms for first 5s (catches libbgmi/libDARK in JNI_OnLoad)
     for (int i = 0; i < 200; ++i) {
@@ -2224,8 +2245,6 @@ extern "C" {
 }
 
 static void installOrReassertPassiveNativeCrashDiagnostics() {
-    // STEP 1 A/B TEST: disable custom SIGSEGV/SIGBUS/SIGABRT handler & FEATURESTIC RESCUE
-    return;
     initRealLibcProcessFunctions();
     gOurSignalHandler = reinterpret_cast<void *>(passiveNativeCrashDiagnosticsHandler);
     struct sigaction sa{};
@@ -2900,6 +2919,7 @@ void nativeHook(JNIEnv *env) {
     BinderHook::init(env);
     DexFileHook::init(env);
     NativeVfsHook::init();
+    VmDetectionBypass::init(env);
     installHeapAndRefBaseSafetyGuards();
     startNativeGuardWatcherThread();
 }

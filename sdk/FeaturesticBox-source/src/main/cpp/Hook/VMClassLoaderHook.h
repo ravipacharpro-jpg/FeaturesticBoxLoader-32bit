@@ -12,6 +12,7 @@
 class VMClassLoaderHook : public BaseHook {
 public:
     static void hideXposed();
+    static void hideVirtualEnv();
     static void init(JNIEnv *env);
 };
 
