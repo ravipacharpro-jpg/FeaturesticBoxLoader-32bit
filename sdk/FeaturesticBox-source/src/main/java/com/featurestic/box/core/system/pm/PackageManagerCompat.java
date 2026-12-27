@@ -327,7 +327,11 @@ public class PackageManagerCompat {
                 && hostInstalled != null
                 && hostInstalled.nativeLibraryDir != null) {
             java.io.File hostLibDir = new java.io.File(hostInstalled.nativeLibraryDir);
-            java.io.File[] hostLibs = hostLibDir.isDirectory()
+            String hostLibArch = hostLibDir.getName();
+            boolean hostLibAbiMatches = FeaturesticBoxCore.is64Bit()
+                    ? ("arm64".equals(hostLibArch) || "x86_64".equals(hostLibArch))
+                    : ("arm".equals(hostLibArch) || "x86".equals(hostLibArch));
+            java.io.File[] hostLibs = (hostLibAbiMatches && hostLibDir.isDirectory())
                     ? hostLibDir.listFiles((dir, name) -> name != null && name.endsWith(".so"))
                     : null;
             if (hostLibs != null && hostLibs.length > 0 && hostLibDir.canRead()) {

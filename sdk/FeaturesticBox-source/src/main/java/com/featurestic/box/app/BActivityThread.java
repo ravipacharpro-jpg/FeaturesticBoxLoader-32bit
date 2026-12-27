@@ -457,6 +457,16 @@ public class BActivityThread extends IBActivityThread.Stub {
         Binder.clearCallingIdentity();
         PackageInfo packageInfo = FeaturesticBoxCore.getBPackageManager().getPackageInfo(packageName, PackageManager.GET_PROVIDERS, BActivityThread.getUserId());
         ApplicationInfo applicationInfo = packageInfo.applicationInfo;
+        // Ensure extracted .so files exist in appLibDir BEFORE createPackageContext() builds LoadedApk / clns
+        File appLibDir = BEnvironment.getAppLibDir(packageName);
+        if (applicationInfo.nativeLibraryDir == null
+                || applicationInfo.nativeLibraryDir.isEmpty()
+                || (!FeaturesticBoxCore.is64Bit() && applicationInfo.nativeLibraryDir.endsWith("/arm64"))
+                || !new File(applicationInfo.nativeLibraryDir).canWrite()) {
+            applicationInfo.nativeLibraryDir = appLibDir.getAbsolutePath();
+        }
+        ensureApkNativeLibsExtracted(applicationInfo, new File(applicationInfo.nativeLibraryDir));
+
         if (packageInfo.providers == null) {
             packageInfo.providers = new ProviderInfo[]{};
         }
@@ -480,9 +490,12 @@ public class BActivityThread extends IBActivityThread.Stub {
                     ? new File(applicationInfo.nativeLibraryDir)
                     : BEnvironment.getAppLibDir(packageName);
             String abiSubDir = FeaturesticBoxCore.is64Bit() ? "arm64-v8a" : "armeabi-v7a";
-            File pluginDir = new File(FeaturesticBoxCore.getContext().getNoBackupFilesDir(), "native");
-            File abiDir = new File(pluginDir, abiSubDir);
-            DexFileCompat.addNativeLibraryDirectories(guestClassLoader, abiDir, resolvedLibDir, pluginDir);
+            File pkgPluginDir = new File(packageContext.getNoBackupFilesDir(), "native");
+            File pkgAbiDir = new File(pkgPluginDir, abiSubDir);
+            File hostPluginDir = new File(FeaturesticBoxCore.getContext().getNoBackupFilesDir(), "native");
+            File hostAbiDir = new File(hostPluginDir, abiSubDir);
+            DexFileCompat.addNativeLibraryDirectories(
+                    guestClassLoader, resolvedLibDir, pkgAbiDir, pkgPluginDir, hostAbiDir, hostPluginDir);
         } catch (Throwable ignored) {
         }
         int targetSdkVersion = applicationInfo.targetSdkVersion;
@@ -863,20 +876,6 @@ public class BActivityThread extends IBActivityThread.Stub {
 
     private void onBeforeApplicationOnCreate(String packageName, String processName, Application app) {
         GameTelemetrySanitizer.sanitizeGameTelemetry(app);
-        if ("com.pubg.imobile".equals(packageName) || (processName != null && processName.contains("imobile"))) {
-            try {
-                System.loadLibrary("UE4");
-            } catch (Throwable t1) {
-                try {
-                    String abiSubDir = FeaturesticBoxCore.is64Bit() ? "arm64-v8a" : "armeabi-v7a";
-                    File ue4 = new File(new File(new File(app.getNoBackupFilesDir(), "native"), abiSubDir), "libUE4.so");
-                    if (ue4.exists()) {
-                        System.load(ue4.getAbsolutePath());
-                    }
-                } catch (Throwable ignored) {
-                }
-            }
-        }
         for (AppLifecycleCallback cb : FeaturesticBoxCore.get().getAppLifecycleCallbacks()) {
             cb.beforeApplicationOnCreate(packageName, processName, app, getUserId());
         }
@@ -906,6 +905,65 @@ public class BActivityThread extends IBActivityThread.Stub {
         }
     }
 
+    private void ensureApkNativeLibsExtracted(ApplicationInfo appInfo, File destDir) {
+        if (appInfo == null || destDir == null) return;
+        String abiSubDir = FeaturesticBoxCore.is64Bit() ? "arm64-v8a" : "armeabi-v7a";
+        extractAbiLibsFromApk(appInfo.sourceDir, abiSubDir, destDir);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && appInfo.splitSourceDirs != null) {
+            for (String splitPath : appInfo.splitSourceDirs) {
+                extractAbiLibsFromApk(splitPath, abiSubDir, destDir);
+            }
+        }
+    }
+
+    private void extractAbiLibsFromApk(String apkPath, String abiSubDir, File destDir) {
+        if (apkPath == null || apkPath.isEmpty() || destDir == null) return;
+        try {
+            if (!destDir.exists()) destDir.mkdirs();
+            try (ZipFile zipFile = new ZipFile(apkPath)) {
+                java.util.Enumeration<? extends ZipEntry> entries = zipFile.entries();
+                while (entries.hasMoreElements()) {
+                    ZipEntry entry = entries.nextElement();
+                    String name = entry.getName();
+                    if (name == null || entry.isDirectory()) continue;
+                    if (!name.startsWith("lib/") || !name.endsWith(".so")) continue;
+
+                    String[] parts = name.split("/");
+                    if (parts.length < 3 || !abiSubDir.equals(parts[1])) continue;
+
+                    File outFile = new File(destDir, parts[2]);
+                    if (outFile.exists() && outFile.length() == entry.getSize() && entry.getSize() > 0) {
+                        outFile.setReadable(true, false);
+                        outFile.setExecutable(true, false);
+                        if (Build.VERSION.SDK_INT >= 34) {
+                            outFile.setWritable(false, false);
+                        }
+                        continue;
+                    }
+                    if (outFile.exists()) {
+                        outFile.setWritable(true, true);
+                    }
+
+                    try (InputStream in = zipFile.getInputStream(entry);
+                         FileOutputStream out = new FileOutputStream(outFile)) {
+                        byte[] buf = new byte[65536];
+                        int read;
+                        while ((read = in.read(buf)) != -1) {
+                            out.write(buf, 0, read);
+                        }
+                        out.flush();
+                    }
+                    outFile.setReadable(true, false);
+                    outFile.setExecutable(true, false);
+                    if (Build.VERSION.SDK_INT >= 34) {
+                        outFile.setWritable(false, false);
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
     /**
      * Extract the cloned game's native .so files from its APK into the app's
      * no_backup/native/<abi>/ directory BEFORE GameActivity.onCreate() tries to
@@ -915,53 +973,9 @@ public class BActivityThread extends IBActivityThread.Stub {
     private void extractNativeLibs(Context ctx, ApplicationInfo appInfo) {
         if (ctx == null || appInfo == null) return;
         try {
-            String apkPath = appInfo.sourceDir;
-            if (apkPath == null || apkPath.isEmpty()) return;
-
             String abiSubDir = FeaturesticBoxCore.is64Bit() ? "arm64-v8a" : "armeabi-v7a";
             File destDir = new File(new File(ctx.getNoBackupFilesDir(), "native"), abiSubDir);
-            if (!destDir.exists()) destDir.mkdirs();
-
-            // If native libs already extracted, skip
-            File[] existing = destDir.listFiles();
-            if (existing != null && existing.length > 0) return;
-
-            ZipFile zipFile = new ZipFile(apkPath);
-            try {
-                java.util.Enumeration<? extends ZipEntry> entries = zipFile.entries();
-                while (entries.hasMoreElements()) {
-                    ZipEntry entry = entries.nextElement();
-                    String name = entry.getName();
-                    if (name == null || entry.isDirectory()) continue;
-
-                    // Match lib/<abi>/lib*.so files only
-                    if (!name.startsWith("lib/")) continue;
-                    if (!name.endsWith(".so")) continue;
-
-                    // Check if it's for our target ABI
-                    String[] parts = name.split("/");
-                    if (parts.length < 3) continue;
-                    String entryAbi = parts[1];
-                    if (!entryAbi.equals(abiSubDir)) continue;
-
-                    File outFile = new File(destDir, parts[2]);
-                    if (outFile.exists()) continue;
-
-                    try (InputStream in = zipFile.getInputStream(entry);
-                         FileOutputStream out = new FileOutputStream(outFile)) {
-                        byte[] buf = new byte[16384];
-                        int read;
-                        while ((read = in.read(buf)) != -1) {
-                            out.write(buf, 0, read);
-                        }
-                        out.flush();
-                        outFile.setReadable(true, false);
-                        outFile.setExecutable(true, false);
-                    }
-                }
-            } finally {
-                zipFile.close();
-            }
+            ensureApkNativeLibsExtracted(appInfo, destDir);
         } catch (Throwable ignored) {
             // Native extraction is best-effort; never crash the game because of it.
         }

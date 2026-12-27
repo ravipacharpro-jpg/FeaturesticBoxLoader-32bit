@@ -72,6 +72,19 @@ public final class FeaturesticHotUpdateSync {
 
             File hostBaseApk = new File(hostInfo.applicationInfo.sourceDir);
             File virtBaseApk = new File(BEnvironment.getAppDir(packageName), "base.apk");
+
+            // Never overwrite a 32-bit imported/virtual APK with an incompatible host APK (e.g. 64-bit Play Store BGMI)
+            if (!com.featurestic.box.utils.AbiUtils.isSupport(hostBaseApk)) {
+                Log.i(TAG, "Skipping host sync for " + packageName + ": host APK ABI does not match "
+                        + (FeaturesticBoxCore.is64Bit() ? "64-bit" : "32-bit") + " container.");
+                com.featurestic.box.FeaturesticAccountSwitcher.ensureSharedObbForSlot(packageName, 0, userId);
+                return false;
+            }
+            if (!FeaturesticBoxCore.is64Bit() && virtBaseApk.isFile() && virtBaseApk.length() > 0) {
+                com.featurestic.box.FeaturesticAccountSwitcher.ensureSharedObbForSlot(packageName, 0, userId);
+                return false;
+            }
+
             boolean apkSizeChanged = hostBaseApk.isFile()
                     && virtBaseApk.isFile()
                     && hostBaseApk.length() > 0

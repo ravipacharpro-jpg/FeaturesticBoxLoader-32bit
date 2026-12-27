@@ -128,7 +128,7 @@ public final class CrashShieldAndResourceHealer {
                 || fullTrace.contains("SignInHubActivity")
                 || fullTrace.contains("SignInConfiguration")
                 || (t instanceof android.os.BadParcelableException && msg.contains("ClassNotFoundException"))
-                || t instanceof UnsatisfiedLinkError
+                || (t instanceof UnsatisfiedLinkError && !msg.contains("libUE4"))
                 || msg.contains("QueryProgress")
                 || fullTrace.contains("GCBGDownloadService")
                 || fullTrace.contains("blue.studio")) {
