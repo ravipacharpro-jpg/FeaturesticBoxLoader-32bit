@@ -620,7 +620,7 @@ static void safe_free(void *ptr) {
         if ((mapbits & 0x2U) != 0) {
             size_t runSize = static_cast<size_t>((mapbits >> 1) & 0x7FFFF000U);
             size_t runPages = runSize >> 12;
-            if ((uptr & 0xFFFU) != 0 || runPages == 0 || pageind + runPages > sJe32ChunkNpages) {
+            if (runPages == 0 || pageind + runPages > sJe32ChunkNpages) {
                 int cnt = ++sSuppressedFreeCount;
                 if (cnt <= 32) {
                     ALOGW("HeapGuard32: SUPPRESSED corrupt large-run free(%p, chunk=%p, pageind=%zu, mapbits=0x%x) [tid=%d, count=%d]",
@@ -797,6 +797,7 @@ static FILE *safe_fopen(const char *pathname, const char *mode);
 static int safe_sigaction(int sig, const struct sigaction *act, struct sigaction *oldact);
 static int safe_sigaction64(int sig, const struct sigaction *act, struct sigaction *oldact);
 static void (*safe_signal(int sig, void (*handler)(int)))(int);
+static int safe_sigaltstack(const stack_t *ss, stack_t *old_ss);
 static int safe_pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset);
 static int safe_sigprocmask(int how, const sigset_t *set, sigset_t *oldset);
 static int safe_sigprocmask64(int how, const sigset64_t *set, sigset64_t *oldset);
@@ -895,6 +896,8 @@ static void processElfRelocTableImpl(uintptr_t baseAddr,
             patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(safe_sigprocmask));
         } else if (strcmp(symName, "sigprocmask64") == 0) {
             patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(safe_sigprocmask64));
+        } else if (strcmp(symName, "sigaltstack") == 0) {
+            patchGotSlotSafe(gotSlot, reinterpret_cast<void *>(safe_sigaltstack));
         }
 
         // 3. File system, device & pseudo-terminal stealth interception
@@ -1782,6 +1785,84 @@ static long safe_syscall(long number, long a1, long a2, long a3, long a4, long a
         errno = EACCES;
         return -1;
     }
+#elif defined(__arm__)
+    if (number == 248 /* __NR_exit_group */) {
+        char tname[32] = {0};
+        prctl(PR_GET_NAME, reinterpret_cast<unsigned long>(tname), 0, 0, 0);
+        ALOGW("FEATURESTIC GUARD: Suppressed syscall exit_group(%ld) tid=%d (%s)",
+              a1, static_cast<int>(gettid()), tname[0] ? tname : "?");
+        safe__exit(static_cast<int>(a1));
+        return 0;
+    }
+    if (number == 1 /* __NR_exit */) {
+        terminateCallingThreadCleanly(static_cast<int>(a1));
+        return 0;
+    }
+    if (number == 37 /* __NR_kill */) {
+        return safe_kill(static_cast<pid_t>(a1), static_cast<int>(a2));
+    }
+    if (number == 238 /* __NR_tkill */) {
+        return safe_tgkill(getpid(), static_cast<pid_t>(a1), static_cast<int>(a2));
+    }
+    if (number == 268 /* __NR_tgkill */) {
+        return safe_tgkill(static_cast<pid_t>(a1), static_cast<pid_t>(a2), static_cast<int>(a3));
+    }
+    if (number == 174 /* __NR_rt_sigaction */ || number == 67 /* __NR_sigaction */) {
+        int sig = static_cast<int>(a1);
+        if ((sig == SIGSEGV || sig == SIGBUS || sig == SIGILL || sig == SIGABRT || sig == SIGSYS || sig == SIGQUIT)
+                && a2 != 0) {
+            ALOGW("FEATURESTIC GUARD: Blocked raw ARM32 syscall sigaction(%ld, sig=%d) from tid=%d",
+                  number, sig, static_cast<int>(gettid()));
+            if (a3 != 0 && sOrigSyscall != nullptr) {
+                sOrigSyscall(number, a1, 0, a3, a4, a5, a6);
+            }
+            return 0;
+        }
+    }
+    if (number == 175 /* __NR_rt_sigprocmask */ && a2 != 0 && (a1 == SIG_BLOCK || a1 == SIG_SETMASK)) {
+        uint64_t mask = 0;
+        size_t sz = (a4 > 0 && static_cast<size_t>(a4) <= sizeof(uint64_t)) ? static_cast<size_t>(a4) : sizeof(uint64_t);
+        memcpy(&mask, reinterpret_cast<const void *>(a2), sz);
+        mask &= ~((1ULL << (SIGSEGV - 1)) | (1ULL << (SIGBUS - 1)) | (1ULL << (SIGILL - 1))
+                  | (1ULL << (SIGABRT - 1)) | (1ULL << (SIGSYS - 1)) | (1ULL << (SIGQUIT - 1)));
+        return sOrigSyscall ? sOrigSyscall(175, a1, reinterpret_cast<long>(&mask), a3, a4, a5, a6) : 0;
+    }
+    if (number == 126 /* __NR_sigprocmask */ && a2 != 0 && (a1 == SIG_BLOCK || a1 == SIG_SETMASK)) {
+        uint32_t mask = *reinterpret_cast<const uint32_t *>(a2);
+        mask &= ~((1U << (SIGSEGV - 1)) | (1U << (SIGBUS - 1)) | (1U << (SIGILL - 1))
+                  | (1U << (SIGABRT - 1)) | (1U << (SIGSYS - 1)) | (1U << (SIGQUIT - 1)));
+        return sOrigSyscall ? sOrigSyscall(126, a1, reinterpret_cast<long>(&mask), a3, a4, a5, a6) : 0;
+    }
+    if (number == 186 /* __NR_sigaltstack */) {
+        return safe_sigaltstack(reinterpret_cast<const stack_t *>(a1), reinterpret_cast<stack_t *>(a2));
+    }
+    if (number == 322 /* __NR_openat */ || number == 334 /* __NR_faccessat */
+            || number == 332 /* __NR_readlinkat */ || number == 327 /* __NR_fstatat64 */
+            || number == 397 /* __NR_statx */) {
+        const char *p = reinterpret_cast<const char *>(a2);
+        if (isTerminalOrPtsPath(p) || (a1 != AT_FDCWD && isPtsDirFd(static_cast<int>(a1)))) {
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    if (number == 5 /* __NR_open */) {
+        const char *p = reinterpret_cast<const char *>(a1);
+        if (isTerminalOrPtsPath(p)) {
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    if (number == 197 /* __NR_fstat64 */) {
+        if (isPtsDirFd(static_cast<int>(a1))) {
+            errno = ENOENT;
+            return -1;
+        }
+    }
+    if (number == 11 /* __NR_execve */ || number == 387 /* __NR_execveat */) {
+        ALOGW("FEATURESTIC GUARD: Blocked raw ARM32 syscall execve(%ld)", number);
+        errno = EACCES;
+        return -1;
+    }
 #endif
     if (sOrigSyscall) {
         return sOrigSyscall(number, a1, a2, a3, a4, a5, a6);
@@ -2475,6 +2556,79 @@ static void passiveNativeCrashDiagnosticsHandler(int sig, siginfo_t *info, void 
             return;
         }
     }
+#elif defined(__arm__)
+    if (ucontext != nullptr && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL)) {
+        auto *uc = reinterpret_cast<ucontext_t *>(ucontext);
+        uintptr_t currentPc = static_cast<uintptr_t>(uc->uc_mcontext.arm_pc);
+        uintptr_t callerLr = static_cast<uintptr_t>(uc->uc_mcontext.arm_lr);
+        bool isRogue = (strstr(tname, "Thread-") != nullptr || strstr(tname, "Anogs") != nullptr
+                        || strstr(tname, "Tss") != nullptr || strstr(tname, "Ace") != nullptr);
+        bool isCritical = isCriticalGameOrMainThread() || isGraphicsOrRenderThread(tname) || isJavaManagedThread(tname);
+
+        if (sig == SIGILL) {
+            static __thread int tConsecutiveArmIll = 0;
+            static __thread uint64_t tLastArmIllMs = 0;
+            struct timespec ts{};
+            clock_gettime(CLOCK_MONOTONIC, &ts);
+            uint64_t nowMs = (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000;
+            if (nowMs - tLastArmIllMs > 2000) tConsecutiveArmIll = 0;
+            tLastArmIllMs = nowMs;
+            tConsecutiveArmIll++;
+
+            if (tConsecutiveArmIll <= 3) {
+                ALOGW("FEATURESTIC RESCUE: Skipping ARM32 SIGILL at PC %p (LR %p) on tid=%d (%s)",
+                      reinterpret_cast<void *>(currentPc), reinterpret_cast<void *>(callerLr),
+                      static_cast<int>(gettid()), tname[0] ? tname : "?");
+                advanceArm32FaultPc(ucontext);
+                return;
+            }
+            if (callerLr >= 0x10000U && isPageMappedSafe(callerLr & ~1U)) {
+                ALOGW("FEATURESTIC RESCUE: Returning from ARM32 SIGILL loop on tid=%d (%s) -> LR %p",
+                      static_cast<int>(gettid()), tname[0] ? tname : "?",
+                      reinterpret_cast<void *>(callerLr));
+                if (callerLr & 1U) {
+                    uc->uc_mcontext.arm_cpsr |= 0x20UL;
+                } else {
+                    uc->uc_mcontext.arm_cpsr &= ~0x20UL;
+                }
+                uc->uc_mcontext.arm_pc = callerLr & ~1UL;
+                uc->uc_mcontext.arm_r0 = 0;
+                return;
+            }
+            if (!isCritical && !isArtInternalDaemonThread(tname) && gettid() != getpid()) {
+                ALOGW("FEATURESTIC RESCUE: Terminating runaway ARM32 SIGILL worker tid=%d (%s)",
+                      static_cast<int>(gettid()), tname[0] ? tname : "?");
+                terminateCallingThreadCleanly(0);
+                return;
+            }
+            advanceArm32FaultPc(ucontext);
+            return;
+        }
+
+        if (sig == SIGBUS || sig == SIGSEGV) {
+            if (!isCritical && !isArtInternalDaemonThread(tname) && isRogue && gettid() != getpid()) {
+                ALOGW("FEATURESTIC RESCUE: Terminating ARM32 anti-cheat worker tid=%d (%s) on sig=%d cleanly",
+                      static_cast<int>(gettid()), tname[0] ? tname : "?", sig);
+                terminateCallingThreadCleanly(0);
+                return;
+            }
+            if (currentPc < 0x10000U || !isPageMappedSafe(currentPc & ~1U)) {
+                if (callerLr >= 0x10000U && isPageMappedSafe(callerLr & ~1U)) {
+                    ALOGW("FEATURESTIC RESCUE: Returning from ARM32 unmapped PC %p -> LR %p on tid=%d (%s)",
+                          reinterpret_cast<void *>(currentPc), reinterpret_cast<void *>(callerLr),
+                          static_cast<int>(gettid()), tname[0] ? tname : "?");
+                    if (callerLr & 1U) {
+                        uc->uc_mcontext.arm_cpsr |= 0x20UL;
+                    } else {
+                        uc->uc_mcontext.arm_cpsr &= ~0x20UL;
+                    }
+                    uc->uc_mcontext.arm_pc = callerLr & ~1UL;
+                    uc->uc_mcontext.arm_r0 = 0;
+                    return;
+                }
+            }
+        }
+    }
 #endif
 
     if (gettid() != getpid() && !isCriticalGameOrMainThread() && !isGraphicsOrRenderThread(tname) && !isArtInternalDaemonThread(tname) && !isJavaManagedThread(tname)) {
@@ -2586,6 +2740,23 @@ static void (*safe_signal(int sig, void (*handler)(int)))(int) {
         return oldSa.sa_handler;
     }
     return SIG_ERR;
+}
+
+static int safe_sigaltstack(const stack_t *ss, stack_t *old_ss) {
+    static int (*origSigaltstack)(const stack_t *, stack_t *) = []() {
+        void *libc = dlopen("libc.so", RTLD_NOLOAD);
+        void *sym = libc ? dlsym(libc, "sigaltstack") : dlsym(RTLD_DEFAULT, "sigaltstack");
+        return reinterpret_cast<int (*)(const stack_t *, stack_t *)>(sym);
+    }();
+    if (ss != nullptr && ((ss->ss_flags & SS_DISABLE) || ss->ss_sp == nullptr || ss->ss_size < MINSIGSTKSZ)) {
+        ALOGW("FEATURESTIC GUARD: Blocked sigaltstack disable/shrink (flags=0x%x, sp=%p, size=%zu) from tid=%d",
+              ss->ss_flags, ss->ss_sp, ss->ss_size, static_cast<int>(gettid()));
+        if (old_ss != nullptr && origSigaltstack != nullptr) {
+            return origSigaltstack(nullptr, old_ss);
+        }
+        return 0;
+    }
+    return origSigaltstack ? origSigaltstack(ss, old_ss) : 0;
 }
 
 static int safe_pthread_sigmask(int how, const sigset_t *set, sigset_t *oldset) {

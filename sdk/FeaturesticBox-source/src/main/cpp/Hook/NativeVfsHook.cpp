@@ -56,6 +56,10 @@
 #define AUDIT_ARCH_AARCH64 0xc00000b7U
 #endif
 
+#ifndef AUDIT_ARCH_ARM
+#define AUDIT_ARCH_ARM 0x40000028U
+#endif
+
 #ifndef MFD_CLOEXEC
 #define MFD_CLOEXEC 0x0001U
 #endif
@@ -1140,7 +1144,11 @@ static ssize_t safe_readlinkat(int dirfd, const char *pathname, char *buf, size_
         return -1;
     }
     if (isProcSelfOrPid(pathname, "exe")) {
+#if defined(__LP64__)
         const char *fakeExe = "/system/bin/app_process64";
+#else
+        const char *fakeExe = "/system/bin/app_process32";
+#endif
         size_t len = strlen(fakeExe);
         if (len > bufsiz) len = bufsiz;
         if (buf && bufsiz > 0) {
@@ -1162,7 +1170,11 @@ static ssize_t safe_readlink(const char *pathname, char *buf, size_t bufsiz) {
         return -1;
     }
     if (isProcSelfOrPid(pathname, "exe")) {
+#if defined(__LP64__)
         const char *fakeExe = "/system/bin/app_process64";
+#else
+        const char *fakeExe = "/system/bin/app_process32";
+#endif
         size_t len = strlen(fakeExe);
         if (len > bufsiz) len = bufsiz;
         if (buf && bufsiz > 0) {
@@ -1545,6 +1557,61 @@ static bool installSeccompVfsFilter() {
     ALOGI("NativeVfsHook: Zero-SIGSYS SECCOMP-BPF signal guard active!");
     return true;
 }
+#elif defined(__arm__)
+static bool installSeccompVfsFilter() {
+    static std::atomic<bool> sInstalled{false};
+    if (sInstalled.exchange(true)) return true;
+
+    constexpr uint32_t RET_SILENT_OK = SECCOMP_RET_ERRNO | 0U;
+    struct sock_filter filter[] = {
+        /* 00 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 4),            // seccomp_data.arch
+        /* 01 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_ARM, 1, 0),
+        /* 02 */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+
+        /* 03 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 56),           // args[5] magic
+        /* 04 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0x5afe5afeU, 0, 1),
+        /* 05 */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+
+        /* 06 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 0),            // nr
+        /* 07 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 174, 4,  0),  // __NR_rt_sigaction -> 12
+        /* 08 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 67,  3,  0),  // __NR_sigaction -> 12
+        /* 09 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 37,  9,  0),  // __NR_kill -> 19
+        /* 10 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 238, 8,  0),  // __NR_tkill -> 19
+        /* 11 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 268, 9,  17), // __NR_tgkill -> 21 else 29
+
+        /* 12 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 24),           // sigaction act (args[1])
+        /* 13 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 0,   15, 0),  // act==NULL -> 29 ALLOW
+        /* 14 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 16),           // sig (args[0])
+        /* 15 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 11,  12, 0),  // SIGSEGV -> 28
+        /* 16 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 7,   11, 0),  // SIGBUS -> 28
+        /* 17 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 6,   10, 0),  // SIGABRT -> 28
+        /* 18 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 4,   9,  10), // SIGILL -> 28 else 29
+
+        /* 19 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 24),           // kill/tkill sig (args[1])
+        /* 20 */ BPF_JUMP(BPF_JMP | BPF_JA, 1, 0, 0),              // -> 22
+        /* 21 */ BPF_STMT(BPF_LD | BPF_W | BPF_ABS, 32),           // tgkill sig (args[2])
+        /* 22 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 11,  5,  0),  // SIGSEGV -> 28
+        /* 23 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 7,   4,  0),  // SIGBUS -> 28
+        /* 24 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 6,   3,  0),  // SIGABRT -> 28
+        /* 25 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 4,   2,  0),  // SIGILL -> 28
+        /* 26 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 9,   1,  0),  // SIGKILL -> 28
+        /* 27 */ BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, 15,  0,  1),  // SIGTERM -> 28 else 29
+        /* 28 */ BPF_STMT(BPF_RET | BPF_K, RET_SILENT_OK),
+        /* 29 */ BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+    };
+
+    struct sock_fprog prog{};
+    prog.len = static_cast<unsigned short>(sizeof(filter) / sizeof(filter[0]));
+    prog.filter = filter;
+
+    prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+    if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &prog) != 0) {
+        ALOGW("NativeVfsHook: Failed to install ARM32 zero-SIGSYS SECCOMP guard (errno=%d)", errno);
+        return false;
+    }
+    ALOGI("NativeVfsHook: ARM32 Zero-SIGSYS SECCOMP-BPF signal guard active!");
+    return true;
+}
 #else
 static bool installSeccompVfsFilter() {
     return false;
@@ -1617,8 +1684,8 @@ void init() {
     if (readlinkSym) sOrigReadlink = reinterpret_cast<readlink_fn_t>(readlinkSym);
 
     ALOGI("NativeVfsHook: Libc inline hooks safely disabled: zero tampering on libc.so text segment for Tencent Anti-Cheat");
-    installSeccompVfsFilter();
 #endif
+    installSeccompVfsFilter();
 }
 
 int rawDirectOpen(const char *path, int flags, mode_t mode) {
