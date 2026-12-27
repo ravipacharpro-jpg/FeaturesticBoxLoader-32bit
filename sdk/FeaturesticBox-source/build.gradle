@@ -81,12 +81,12 @@ android {
         buildConfigField 'String', 'SDK_PANEL_SIGNING_PUBLIC_KEY', buildConfigQuote(sdkPanelSigningPublicKey)
 
         ndk {
-            // Universal by default (32-bit + 64-bit + emulator). Pass -PabiMode=64 or -PabiMode=32 to build single-bitness AARs.
-            def abiMode = (project.findProperty("abiMode") ?: "universal").toString().toLowerCase()
+            // 32-bit (armeabi-v7a) by default for 32-bit BoxLoader (Android 10-18 + PC Houdini).
+            def abiMode = (project.findProperty("abiMode") ?: "32").toString().toLowerCase()
             if (abiMode == "64" || abiMode == "64bit" || abiMode == "arm64") {
                 abiFilters "arm64-v8a", "x86_64"
             } else if (abiMode == "32" || abiMode == "32bit" || abiMode == "arm32") {
-                abiFilters "armeabi-v7a", "x86"
+                abiFilters "armeabi-v7a"
             } else {
                 abiFilters "armeabi-v7a", "arm64-v8a", "x86", "x86_64"
             }

@@ -19,6 +19,7 @@ import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.view.Window;
 import android.view.WindowManager;
+import android.widget.EditText;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -28,6 +29,7 @@ import android.widget.Toast;
 
 import com.featurestic.box.FeaturesticBoxCore;
 import com.featurestic.box.FeaturesticCloudPluginLoader;
+import com.featurestic.box.entity.pm.InstallResult;
 import com.rdx.loader.R;
 import com.rdx.loader.sdk.FeaturesticSdkHelper;
 import com.rdx.loader.sdk.FileCopyTask;
@@ -44,9 +46,12 @@ public class TrialMainActivity extends Activity {
     private static final int REQ_PICK_SO = 4001;
     private static final int REQ_SAF_OBB_TREE = 4002;
     private static final int REQ_SAF_OBB_FILE = 4003;
+    private static final int REQ_PICK_GAME_APK = 4004;
     private static final String TARGET_PKG = "com.pubg.imobile";
     private static final String SHIELD_CONFIG_URL = "https://featurestic-shield-panel.vercel.app/api/config?slug=featurestic-box-loader";
 
+    private TextView tvApkStatus;
+    private TextView btnImportApk;
     private TextView tvSoStatus;
     private TextView tvObbStatus;
     private TextView btnImportObb;
@@ -70,6 +75,7 @@ public class TrialMainActivity extends Activity {
         buildAppleUi();
         fetchShieldSdkConfig();
         restoreSavedSo();
+        refreshApkStatus();
         refreshObbStatus();
     }
 
@@ -107,7 +113,7 @@ public class TrialMainActivity extends Activity {
         topCol.addView(logo);
 
         TextView title = new TextView(this);
-        title.setText("FeaturesticBoxLoader");
+        title.setText("FeaturesticBoxLoader 32-Bit");
         title.setTextColor(Color.WHITE);
         title.setTextSize(25);
         title.setLetterSpacing(-0.02f);
@@ -116,7 +122,7 @@ public class TrialMainActivity extends Activity {
         topCol.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("FeaturesticBox  |  RAM-Only Trial");
+        sub.setText("FeaturesticBox  |  32-Bit ARMv7 (Phone & PC)");
         sub.setTextColor(Color.parseColor("#38BDF8"));
         sub.setTextSize(13);
         sub.setGravity(Gravity.CENTER);
@@ -156,8 +162,31 @@ public class TrialMainActivity extends Activity {
         channelCard.addView(chBtn);
         topCol.addView(channelCard);
 
-        // Colorful Status Card (Game OBB + Plugin .so with Apple X button)
+        // Colorful Status Card (32-bit Game APK + Game OBB + Plugin .so with Apple X button)
         LinearLayout statusCard = makeGlassCard("#141923", "#263142");
+
+        LinearLayout apkRow = new LinearLayout(this);
+        apkRow.setOrientation(LinearLayout.HORIZONTAL);
+        apkRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView apkLabel = makeLabel("32-Bit Game", "#34D399");
+        tvApkStatus = makeBadge("Checking...", "#0C2D48", "#38BDF8");
+        btnImportApk = makeBadge("Import APK", "#143322", "#34D399");
+        LinearLayout.LayoutParams apkImpLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        apkImpLp.leftMargin = dp(8);
+        btnImportApk.setLayoutParams(apkImpLp);
+        btnImportApk.setOnClickListener(v -> {
+            if (!isCopyingObb) {
+                pendingLaunchAfterSafObb = false;
+                show32BitApkChooser();
+            }
+        });
+        apkRow.addView(apkLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        apkRow.addView(tvApkStatus);
+        apkRow.addView(btnImportApk);
+        statusCard.addView(apkRow);
+
+        statusCard.addView(makeDivider());
 
         LinearLayout obbRow = new LinearLayout(this);
         obbRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -361,6 +390,26 @@ public class TrialMainActivity extends Activity {
         }).start();
     }
 
+    private void refreshApkStatus() {
+        new Thread(() -> {
+            boolean installed = false;
+            try {
+                FeaturesticBoxCore.get().ensureInitialized(getApplicationContext());
+                installed = FeaturesticBoxCore.get().isInstalled(TARGET_PKG, 0);
+            } catch (Throwable ignored) {}
+            final boolean isInst = installed;
+            runOnUiThread(() -> {
+                if (isInst) {
+                    tvApkStatus.setText("32-Bit Ready");
+                    styleBadge(tvApkStatus, "#143322", "#30D158");
+                } else {
+                    tvApkStatus.setText("APK Needed");
+                    styleBadge(tvApkStatus, "#2D2114", "#FBBF24");
+                }
+            });
+        }, "Featurestic-CheckApk").start();
+    }
+
     private void refreshObbStatus() {
         boolean hasPerm = FileCopyTask.hasAllFilesPermission(this);
         boolean obbReady = FileCopyTask.hasValidVirtualObb(TARGET_PKG);
@@ -389,12 +438,18 @@ public class TrialMainActivity extends Activity {
             return;
         }
 
-        if (FileCopyTask.hasValidVirtualObb(TARGET_PKG)) {
+        boolean apkReady = false;
+        try {
+            FeaturesticBoxCore.get().ensureInitialized(getApplicationContext());
+            apkReady = FeaturesticBoxCore.get().isInstalled(TARGET_PKG, 0);
+        } catch (Throwable ignored) {}
+
+        if (apkReady && FileCopyTask.hasValidVirtualObb(TARGET_PKG)) {
             launchPreparedGame();
             return;
         }
 
-        setObbLoadingUi(true, "Preparing OBB...", true, 0);
+        setObbLoadingUi(true, "Preparing 32-Bit Game...", true, 0);
         FileCopyTask task = new FileCopyTask(this);
         task.installOrFixPkg(TARGET_PKG, (percent, copiedBytes, totalBytes, fileName) -> {
             long copiedMb = copiedBytes / (1024L * 1024L);
@@ -407,9 +462,17 @@ public class TrialMainActivity extends Activity {
         }, (success, message) -> {
             runOnUiThread(() -> {
                 setObbLoadingUi(false, "Start Game", true, 0);
+                refreshApkStatus();
                 refreshObbStatus();
-                if (success && FileCopyTask.hasValidVirtualObb(TARGET_PKG)) {
+                if (success && FeaturesticBoxCore.get().isInstalled(TARGET_PKG, 0)
+                        && FileCopyTask.hasValidVirtualObb(TARGET_PKG)) {
                     launchPreparedGame();
+                } else if (!FeaturesticBoxCore.get().isInstalled(TARGET_PKG, 0)) {
+                    Toast.makeText(this,
+                            message != null && !message.isEmpty() ? message : "Install 32-bit BGMI APK / XAPK",
+                            Toast.LENGTH_LONG).show();
+                    pendingLaunchAfterSafObb = true;
+                    show32BitApkChooser();
                 } else {
                     pendingLaunchAfterSafObb = true;
                     showObbImportChooser();
@@ -446,6 +509,135 @@ public class TrialMainActivity extends Activity {
         }
         btnStartGame.setEnabled(!loading);
         btnStartGame.setText(buttonText);
+    }
+
+    private void show32BitApkChooser() {
+        if (isFinishing()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("Install 32-Bit BGMI (armeabi-v7a)")
+                .setMessage("Select a 32-bit BGMI .apk / .xapk / .apks / .zip file from storage, or paste a direct GitHub Release / CDN URL to download & install inside the 32-bit container.")
+                .setPositiveButton("Pick APK / XAPK", (d, w) -> {
+                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    pick.addCategory(Intent.CATEGORY_OPENABLE);
+                    pick.setType("*/*");
+                    startActivityForResult(pick, REQ_PICK_GAME_APK);
+                })
+                .setNeutralButton("GitHub / Direct URL", (d, w) -> showApkUrlDialog())
+                .setNegativeButton("Cancel", (d, w) -> pendingLaunchAfterSafObb = false)
+                .show();
+    }
+
+    private void showApkUrlDialog() {
+        if (isFinishing()) return;
+        final EditText input = new EditText(this);
+        input.setHint("https://github.com/.../bgmi-32bit.apk");
+        input.setSingleLine(true);
+        new AlertDialog.Builder(this)
+                .setTitle("Download 32-Bit Game APK")
+                .setMessage("Paste direct .apk / .xapk / .apks URL (e.g. GitHub Releases):")
+                .setView(input)
+                .setPositiveButton("Download & Install", (d, w) -> {
+                    String url = input.getText() != null ? input.getText().toString().trim() : "";
+                    if (!url.startsWith("http://") && !url.startsWith("https://")) {
+                        Toast.makeText(this, "Enter a valid http/https URL", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    downloadAndInstall32BitApk(url);
+                })
+                .setNegativeButton("Cancel", (d, w) -> pendingLaunchAfterSafObb = false)
+                .show();
+    }
+
+    private void downloadAndInstall32BitApk(final String urlStr) {
+        final boolean autoLaunch = pendingLaunchAfterSafObb;
+        pendingLaunchAfterSafObb = false;
+        setObbLoadingUi(true, "Downloading 32-bit APK...", false, 0);
+        new Thread(() -> {
+            java.io.File tmpFile = null;
+            HttpURLConnection conn = null;
+            try {
+                String cleanName = "game32_download.apk";
+                String lower = urlStr.toLowerCase(java.util.Locale.US);
+                if (lower.contains(".xapk")) cleanName = "game32_download.xapk";
+                else if (lower.contains(".apks")) cleanName = "game32_download.apks";
+                else if (lower.contains(".zip")) cleanName = "game32_download.zip";
+                tmpFile = new java.io.File(getCacheDir(), cleanName);
+                if (tmpFile.exists()) //noinspection ResultOfMethodCallIgnored
+                    tmpFile.delete();
+
+                URL url = new URL(urlStr);
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                int code = conn.getResponseCode();
+                if (code != HttpURLConnection.HTTP_OK) {
+                    throw new RuntimeException("HTTP " + code);
+                }
+                long total = conn.getContentLengthLong();
+                long downloaded = 0;
+                byte[] buf = new byte[65536];
+                try (java.io.InputStream in = conn.getInputStream();
+                     java.io.FileOutputStream out = new java.io.FileOutputStream(tmpFile)) {
+                    int n;
+                    long lastUi = 0;
+                    while ((n = in.read(buf)) != -1) {
+                        out.write(buf, 0, n);
+                        downloaded += n;
+                        long now = System.currentTimeMillis();
+                        if (now - lastUi > 200) {
+                            lastUi = now;
+                            final int pct = total > 0 ? (int) ((downloaded * 100L) / total) : 0;
+                            final long mb = downloaded / (1024L * 1024L);
+                            runOnUiThread(() -> setObbLoadingUi(
+                                    true,
+                                    total > 0 ? ("Downloading APK (" + pct + "%) - " + mb + " MB") : ("Downloading APK - " + mb + " MB"),
+                                    total <= 0,
+                                    pct));
+                        }
+                    }
+                }
+                installStaged32BitFile(tmpFile, autoLaunch);
+            } catch (Throwable t) {
+                if (tmpFile != null && tmpFile.exists()) //noinspection ResultOfMethodCallIgnored
+                    tmpFile.delete();
+                runOnUiThread(() -> {
+                    setObbLoadingUi(false, "Start Game", true, 0);
+                    Toast.makeText(this, "Download failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "Featurestic-Apk32-Download").start();
+    }
+
+    private void installStaged32BitFile(final java.io.File file, final boolean autoLaunch) {
+        runOnUiThread(() -> setObbLoadingUi(true, "Installing 32-Bit APK...", true, 0));
+        try {
+            FeaturesticBoxCore.get().ensureInitialized(getApplicationContext());
+            InstallResult res = FeaturesticBoxCore.get().installBundleAsUser(file, 0);
+            boolean ok = res != null && res.success && FeaturesticBoxCore.get().isInstalled(TARGET_PKG, 0);
+            String msg = ok ? "32-bit Game installed!" : (res != null && res.msg != null ? res.msg : "Install failed");
+            //noinspection ResultOfMethodCallIgnored
+            file.delete();
+            runOnUiThread(() -> {
+                setObbLoadingUi(false, "Start Game", true, 0);
+                refreshApkStatus();
+                refreshObbStatus();
+                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                if (ok && autoLaunch) {
+                    onStartGameClicked();
+                }
+            });
+        } catch (Throwable t) {
+            //noinspection ResultOfMethodCallIgnored
+            file.delete();
+            runOnUiThread(() -> {
+                setObbLoadingUi(false, "Start Game", true, 0);
+                refreshApkStatus();
+                Toast.makeText(this, "Install error: " + t.getMessage(), Toast.LENGTH_LONG).show();
+            });
+        }
     }
 
     private void showObbImportChooser() {
@@ -499,6 +691,40 @@ public class TrialMainActivity extends Activity {
                     runOnUiThread(() -> Toast.makeText(this, "Invalid .so: " + t.getMessage(), Toast.LENGTH_LONG).show());
                 }
             }).start();
+        } else if (requestCode == REQ_PICK_GAME_APK) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                pendingLaunchAfterSafObb = false;
+                return;
+            }
+            final Uri uri = data.getData();
+            final String name = getFileName(uri);
+            final boolean autoLaunch = pendingLaunchAfterSafObb;
+            pendingLaunchAfterSafObb = false;
+            setObbLoadingUi(true, "Importing 32-Bit APK...", true, 0);
+            new Thread(() -> {
+                java.io.File tmpFile = new java.io.File(getCacheDir(),
+                        (name != null && !name.isEmpty()) ? name.replaceAll("[^a-zA-Z0-9._-]", "_") : "import32.apk");
+                try {
+                    try (java.io.InputStream in = getContentResolver().openInputStream(uri);
+                         java.io.FileOutputStream out = new java.io.FileOutputStream(tmpFile)) {
+                        if (in == null) throw new RuntimeException("Cannot read selected file");
+                        byte[] buf = new byte[65536];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                        }
+                    }
+                    installStaged32BitFile(tmpFile, autoLaunch);
+                } catch (Throwable t) {
+                    if (tmpFile.exists()) //noinspection ResultOfMethodCallIgnored
+                        tmpFile.delete();
+                    runOnUiThread(() -> {
+                        setObbLoadingUi(false, "Start Game", true, 0);
+                        Toast.makeText(this, "APK import failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
+                    });
+                }
+            }, "Featurestic-Apk32-Import").start();
+            return;
         } else if (requestCode == REQ_SAF_OBB_TREE || requestCode == REQ_SAF_OBB_FILE) {
             if (resultCode != RESULT_OK || data == null || data.getData() == null) {
                 if (requestCode == REQ_SAF_OBB_TREE && pendingLaunchAfterSafObb) {

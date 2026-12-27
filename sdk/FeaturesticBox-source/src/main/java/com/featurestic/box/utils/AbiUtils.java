@@ -33,17 +33,10 @@ public class AbiUtils {
         if (abiUtils.isEmptyAib()) {
             return true;
         }
-        if (Build.SUPPORTED_ABIS != null) {
-            for (String supportedAbi : Build.SUPPORTED_ABIS) {
-                if (abiUtils.mLibs.contains(supportedAbi)) {
-                    return true;
-                }
-            }
-        }
         if (FeaturesticBoxCore.is64Bit()) {
-            return abiUtils.is64Bit() || abiUtils.is32Bit();
+            return abiUtils.is64Bit();
         } else {
-            return abiUtils.is32Bit() || abiUtils.is64Bit();
+            return abiUtils.is32Bit();
         }
     }
 

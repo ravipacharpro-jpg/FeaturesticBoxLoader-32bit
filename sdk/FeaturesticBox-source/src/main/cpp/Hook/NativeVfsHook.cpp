@@ -437,7 +437,7 @@ static int createVirtualProcMapsFd() {
                 if (!shouldFilterMapsLine(lineBuf)) {
                     // Rewrite container virtual path / loader pkg name to make it look native
                     std::string lineStr(lineBuf);
-                    for (const char *loaderPkg : {"com.featurestic.boxloader", "com.featurestic.loader"}) {
+                    for (const char *loaderPkg : {"com.featurestic.boxloader32", "com.featurestic.boxloader", "com.featurestic.loader"}) {
                         std::string vMarker = std::string("/") + loaderPkg + "/virtual";
                         size_t vPos = lineStr.find(vMarker);
                         if (vPos != std::string::npos) {
