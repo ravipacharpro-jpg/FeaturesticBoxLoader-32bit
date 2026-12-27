@@ -103,6 +103,10 @@
         android:usesCleartextTraffic="true"
         tools:replace="android:label,android:theme,android:allowBackup,android:largeHeap,android:icon,android:roundIcon">
 
+        <uses-library
+            android:name="org.apache.http.legacy"
+            android:required="false" />
+
         <activity
             android:name=".ui.TrialMainActivity"
             android:exported="true"

@@ -171,18 +171,21 @@ public final class AppInstrumentation extends BaseInstrumentationDelegate implem
 	public Application newApplication(ClassLoader cl, String className, Context context)
 	throws InstantiationException, IllegalAccessException, ClassNotFoundException {
 		ContextCompat.fix(context);
-		//fixSharedLibraryLoaders(cl);
+		fixSharedLibraryLoaders(cl);
 		BActivityThread.currentActivityThread().loadXposed(context);
 		delegateAppClassLoader = context.getClassLoader();
 		return super.newApplication(cl, className, context);
 	}
 
 	private void fixSharedLibraryLoaders(ClassLoader cl) {
+		if (cl == null) return;
 		try {
-			Object classLoaders = BRBaseDexClassLoader.get(ContextCompat.class.getClassLoader()).sharedLibraryLoaders();
-			BRBaseDexClassLoader.get(cl)._set_sharedLibraryLoaders(classLoaders);
-		} catch (Exception e) {
-			e.printStackTrace();
+			Object hostLoaders = BRBaseDexClassLoader.get(ContextCompat.class.getClassLoader()).sharedLibraryLoaders();
+			Object guestLoaders = BRBaseDexClassLoader.get(cl).sharedLibraryLoaders();
+			if (hostLoaders != null && (guestLoaders == null || (guestLoaders instanceof ClassLoader[] && ((ClassLoader[]) guestLoaders).length == 0))) {
+				BRBaseDexClassLoader.get(cl)._set_sharedLibraryLoaders(hostLoaders);
+			}
+		} catch (Throwable ignored) {
 		}
 	}
 

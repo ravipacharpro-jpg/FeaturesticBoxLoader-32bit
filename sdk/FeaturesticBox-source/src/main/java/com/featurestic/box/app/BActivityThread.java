@@ -496,6 +496,7 @@ public class BActivityThread extends IBActivityThread.Stub {
             File hostAbiDir = new File(hostPluginDir, abiSubDir);
             DexFileCompat.addNativeLibraryDirectories(
                     guestClassLoader, resolvedLibDir, pkgAbiDir, pkgPluginDir, hostAbiDir, hostPluginDir);
+            ensureApacheHttpLegacyLoaded(guestClassLoader);
         } catch (Throwable ignored) {
         }
         int targetSdkVersion = applicationInfo.targetSdkVersion;
@@ -978,6 +979,80 @@ public class BActivityThread extends IBActivityThread.Stub {
             ensureApkNativeLibsExtracted(appInfo, destDir);
         } catch (Throwable ignored) {
             // Native extraction is best-effort; never crash the game because of it.
+        }
+    }
+
+    private void ensureApacheHttpLegacyLoaded(ClassLoader guestClassLoader) {
+        if (guestClassLoader == null) return;
+        try {
+            Class.forName("org.apache.http.ProtocolVersion", false, guestClassLoader);
+            return;
+        } catch (Throwable ignored) {
+        }
+
+        String[] candidates = new String[]{
+                "/system/framework/org.apache.http.legacy.jar",
+                "/system/framework/org.apache.http.legacy.boot.jar"
+        };
+        for (String jarPath : candidates) {
+            File jarFile = new File(jarPath);
+            if (!jarFile.isFile()) continue;
+            try {
+                Object pathList = Reflector.on("dalvik.system.BaseDexClassLoader")
+                        .field("pathList")
+                        .get(guestClassLoader);
+                if (pathList != null) {
+                    try {
+                        Method m2 = pathList.getClass().getDeclaredMethod("addDexPath", String.class, File.class);
+                        m2.setAccessible(true);
+                        m2.invoke(pathList, jarPath, null);
+                    } catch (Throwable ignored2) {
+                        try {
+                            Method m3 = pathList.getClass().getDeclaredMethod("addDexPath", String.class, File.class, boolean.class);
+                            m3.setAccessible(true);
+                            m3.invoke(pathList, jarPath, null, true);
+                        } catch (Throwable ignored3) {
+                        }
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+
+            try {
+                Class.forName("org.apache.http.ProtocolVersion", false, guestClassLoader);
+                Log.i(TAG, "Injected Apache HTTP legacy jar into guestClassLoader via DexPathList: " + jarPath);
+                return;
+            } catch (Throwable ignored) {
+            }
+
+            try {
+                ClassLoader parent = ClassLoader.getSystemClassLoader() != null
+                        ? ClassLoader.getSystemClassLoader().getParent() : null;
+                dalvik.system.PathClassLoader httpCl = new dalvik.system.PathClassLoader(jarPath, parent);
+                ClassLoader[] existing = null;
+                try {
+                    existing = Reflector.on("dalvik.system.BaseDexClassLoader")
+                            .field("sharedLibraryLoaders")
+                            .get(guestClassLoader);
+                } catch (Throwable ignored) {
+                }
+                ClassLoader[] updated;
+                if (existing != null && existing.length > 0) {
+                    updated = new ClassLoader[existing.length + 1];
+                    System.arraycopy(existing, 0, updated, 0, existing.length);
+                    updated[existing.length] = httpCl;
+                } else {
+                    updated = new ClassLoader[]{httpCl};
+                }
+                Reflector.on("dalvik.system.BaseDexClassLoader")
+                        .field("sharedLibraryLoaders")
+                        .set(guestClassLoader, updated);
+                Class.forName("org.apache.http.ProtocolVersion", false, guestClassLoader);
+                Log.i(TAG, "Injected Apache HTTP legacy jar via sharedLibraryLoaders: " + jarPath);
+                return;
+            } catch (Throwable t) {
+                Log.w(TAG, "Failed to inject Apache HTTP legacy jar " + jarPath + ": " + t.getMessage());
+            }
         }
     }
 }
