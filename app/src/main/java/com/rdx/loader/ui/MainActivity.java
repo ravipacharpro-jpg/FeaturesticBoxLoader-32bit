@@ -494,25 +494,43 @@ public class MainActivity extends AppCompatActivity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_SOCIAL_LOGIN) {
             refreshSocialAccountCard();
-        } else if (requestCode == REQ_SAF_OBB_TREE && resultCode == RESULT_OK && data != null && data.getData() != null) {
-            final android.net.Uri treeUri = data.getData();
+        } else if (requestCode == REQ_SAF_OBB_TREE || requestCode == REQ_SAF_OBB_FILE) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                if (requestCode == REQ_SAF_OBB_TREE && pendingLaunchAfterSafObb) {
+                    Toast.makeText(this, "Folder access blocked or canceled - pick the .obb file directly", Toast.LENGTH_LONG).show();
+                    try {
+                        startActivityForResult(FeaturesticSdkHelper.createObbFilePickerIntent(), REQ_SAF_OBB_FILE);
+                    } catch (Throwable ignored) {
+                        pendingLaunchAfterSafObb = false;
+                    }
+                } else {
+                    pendingLaunchAfterSafObb = false;
+                }
+                return;
+            }
+            final android.net.Uri uri = data.getData();
             final boolean autoLaunch = pendingLaunchAfterSafObb;
             pendingLaunchAfterSafObb = false;
-            setLaunchLoading(true, "Copying OBB...");
+            setLaunchLoading(true, "Copying OBB (0%)");
             Toast.makeText(this, "Copying BGMI OBB automatically, please wait...", Toast.LENGTH_SHORT).show();
             new Thread(() -> {
                 String curPkg = getTargetPkg();
-                boolean ok = FeaturesticSdkHelper.copyObbFromSafTreeUri(MainActivity.this, treeUri, curPkg);
+                boolean ok = FeaturesticSdkHelper.copyObbFromUri(MainActivity.this, uri, curPkg,
+                        (percent, copiedBytes, totalBytes, fileName) -> runOnUiThread(() -> {
+                            if (isLaunching) {
+                                tvLaunchLabel.setText("Copying OBB (" + percent + "%)");
+                            }
+                        }));
                 runOnUiThread(() -> {
                     setLaunchLoading(false, "START GAME");
-                    if (ok) {
+                    if (ok && FeaturesticSdkHelper.hasVirtualObbFiles(curPkg)) {
                         Toast.makeText(MainActivity.this, "OBB Copied Successfully!", Toast.LENGTH_SHORT).show();
                         if (autoLaunch) {
                             launchGameNow();
                         }
                     } else {
                         Toast.makeText(MainActivity.this,
-                                "No .obb file found in selected folder. Select Android/obb/" + curPkg,
+                                "No .obb file found. Select Android/obb/" + curPkg + " or the .obb file.",
                                 Toast.LENGTH_LONG).show();
                     }
                 });
@@ -755,6 +773,7 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private static final int REQ_SAF_OBB_TREE = 3301;
+    private static final int REQ_SAF_OBB_FILE = 3302;
     private boolean pendingLaunchAfterSafObb = false;
 
     private void syncObbFiles() {
@@ -783,7 +802,12 @@ public class MainActivity extends AppCompatActivity {
             Toast.makeText(this, "Select 'Use this folder' to grant OBB access for " + pkg, Toast.LENGTH_LONG).show();
             startActivityForResult(intent, REQ_SAF_OBB_TREE);
         } catch (Throwable t) {
-            syncObbFiles();
+            try {
+                startActivityForResult(FeaturesticSdkHelper.createObbFilePickerIntent(), REQ_SAF_OBB_FILE);
+            } catch (Throwable ignored) {
+                pendingLaunchAfterSafObb = false;
+                syncObbFiles();
+            }
         }
     }
 

@@ -537,99 +537,56 @@ public final class FeaturesticSdkHelper {
         return intent;
     }
 
+    public static Intent createObbFilePickerIntent() {
+        Intent intent = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        intent.setType("*/*");
+        intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION
+                | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        return intent;
+    }
+
     public static boolean tryCopyObbFromSavedSaf(Context context, String packageName) {
         if (context == null || packageName == null) return false;
-        try {
-            SharedPreferences sp = context.getSharedPreferences(PREF_SETUP, Context.MODE_PRIVATE);
-            String saved = sp.getString("saf_obb_uri_" + packageName, null);
-            if (saved != null && !saved.isEmpty()) {
-                return copyObbFromSafTreeUri(context, Uri.parse(saved), packageName);
-            }
-        } catch (Throwable ignored) {
+        Uri saved = FileCopyTask.getSavedSafTreeUri(context, packageName);
+        if (saved != null) {
+            return copyObbFromSafTreeUri(context, saved, packageName);
         }
         return false;
     }
 
     public static boolean copyObbFromSafTreeUri(Context context, Uri treeUri, String packageName) {
-        if (context == null || treeUri == null || packageName == null || packageName.isEmpty()) return false;
+        return copyObbFromUri(context, treeUri, packageName, null);
+    }
+
+    public static boolean copyObbFromUri(Context context, Uri uri, String packageName,
+                                         FileCopyTask.ProgressCallback progressCallback) {
+        if (context == null || uri == null || packageName == null || packageName.isEmpty()) return false;
         try {
             try {
                 context.getContentResolver().takePersistableUriPermission(
-                        treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
             } catch (Throwable ignored) {
             }
-            context.getSharedPreferences(PREF_SETUP, Context.MODE_PRIVATE)
-                    .edit()
-                    .putString("saf_obb_uri_" + packageName, treeUri.toString())
-                    .apply();
-
-            File dstDir = new File("/storage/emulated/0/SdCard/Android/obb/" + packageName);
-            if (!dstDir.exists()) {
-                //noinspection ResultOfMethodCallIgnored
-                dstDir.mkdirs();
+            if (android.provider.DocumentsContract.isTreeUri(uri)) {
+                context.getSharedPreferences(PREF_SETUP, Context.MODE_PRIVATE)
+                        .edit()
+                        .putString("saf_obb_uri_" + packageName, uri.toString())
+                        .apply();
             }
-
-            String treeDocId = android.provider.DocumentsContract.getTreeDocumentId(treeUri);
-            Uri childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId);
-            String[] proj = new String[]{
-                    android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
-                    android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
-                    android.provider.DocumentsContract.Document.COLUMN_SIZE
-            };
-
-            boolean copiedAny = false;
-            try (android.database.Cursor cursor = context.getContentResolver().query(childrenUri, proj, null, null, null)) {
-                if (cursor != null) {
-                    while (cursor.moveToNext()) {
-                        String docId = cursor.getString(0);
-                        String name = cursor.getString(1);
-                        long size = cursor.getLong(2);
-                        if (name == null || !name.toLowerCase(java.util.Locale.US).endsWith(".obb")) {
-                            continue;
-                        }
-                        File dstFile = new File(dstDir, name);
-                        if (dstFile.exists() && size > 0 && dstFile.length() == size) {
-                            copiedAny = true;
-                            continue;
-                        }
-                        Uri fileUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
-                        File tmpFile = new File(dstDir, name + ".tmp");
-                        try (java.io.InputStream in = context.getContentResolver().openInputStream(fileUri);
-                             java.io.FileOutputStream out = new java.io.FileOutputStream(tmpFile)) {
-                            if (in == null) continue;
-                            byte[] buf = new byte[1024 * 256];
-                            int n;
-                            while ((n = in.read(buf)) != -1) {
-                                out.write(buf, 0, n);
-                            }
-                            out.flush();
-                        }
-                        if (dstFile.exists()) {
-                            //noinspection ResultOfMethodCallIgnored
-                            dstFile.delete();
-                        }
-                        if (tmpFile.renameTo(dstFile) || dstFile.exists()) {
-                            copiedAny = true;
-                            android.util.Log.i("FeaturesticOBB", "SAF copied OBB: " + dstFile.getAbsolutePath() + " (" + dstFile.length() + " bytes)");
-                            // Also mirror to legacy lowercase Sdcard path for dual-path engine compatibility
-                            try {
-                                File lowerDir = new File("/storage/emulated/0/Sdcard/Android/obb/" + packageName);
-                                if (!lowerDir.exists()) lowerDir.mkdirs();
-                                File lowerFile = new File(lowerDir, name);
-                                if (!lowerFile.exists() || lowerFile.length() != dstFile.length()) {
-                                    try (java.nio.channels.FileChannel srcCh = new java.io.FileInputStream(dstFile).getChannel();
-                                         java.nio.channels.FileChannel dstCh = new java.io.FileOutputStream(lowerFile).getChannel()) {
-                                        srcCh.transferTo(0, srcCh.size(), dstCh);
-                                    }
-                                }
-                            } catch (Throwable ignored) {}
-                        }
+            boolean ok = FileCopyTask.copyFromUri(context, uri, packageName, progressCallback);
+            if (ok) {
+                File dstDir = new File("/storage/emulated/0/SdCard/Android/obb/" + packageName);
+                File[] files = dstDir.listFiles((d, n) -> n != null && n.toLowerCase(java.util.Locale.US).endsWith(".obb"));
+                if (files != null) {
+                    for (File f : files) {
+                        android.util.Log.i("FeaturesticOBB", "SAF copied OBB: " + f.getAbsolutePath() + " (" + f.length() + " bytes)");
                     }
                 }
             }
-            return copiedAny || hasVirtualObbFiles(packageName);
+            return ok || hasVirtualObbFiles(packageName);
         } catch (Throwable t) {
-            android.util.Log.e("FeaturesticOBB", "copyObbFromSafTreeUri error: " + t.getMessage());
+            android.util.Log.e("FeaturesticOBB", "copyObbFromUri error: " + t.getMessage());
             return false;
         }
     }

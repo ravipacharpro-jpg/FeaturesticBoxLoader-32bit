@@ -1,6 +1,7 @@
 package com.rdx.loader.ui;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
@@ -26,9 +27,9 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import com.featurestic.box.FeaturesticBoxCore;
-import com.featurestic.box.core.env.FeaturesticStorageManager;
 import com.rdx.loader.R;
 import com.rdx.loader.sdk.FeaturesticSdkHelper;
+import com.rdx.loader.sdk.FileCopyTask;
 import com.rdx.loader.sdk.LocalSoRamServer;
 
 import java.io.BufferedReader;
@@ -40,17 +41,22 @@ import java.nio.charset.StandardCharsets;
 public class TrialMainActivity extends Activity {
 
     private static final int REQ_PICK_SO = 4001;
+    private static final int REQ_SAF_OBB_TREE = 4002;
+    private static final int REQ_SAF_OBB_FILE = 4003;
     private static final String TARGET_PKG = "com.pubg.imobile";
     private static final String SHIELD_CONFIG_URL = "https://featurestic-shield-panel.vercel.app/api/config?slug=featurestic-box-loader";
 
     private TextView tvSoStatus;
     private TextView tvObbStatus;
+    private TextView btnImportObb;
     private TextView btnClearSo;
     private TextView btnUploadSo;
     private TextView btnStartGame;
     private ProgressBar progressBar;
 
     private volatile String mRamSoUrl = "";
+    private boolean pendingLaunchAfterSafObb = false;
+    private boolean isCopyingObb = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -156,8 +162,20 @@ public class TrialMainActivity extends Activity {
         obbRow.setGravity(Gravity.CENTER_VERTICAL);
         TextView obbLabel = makeLabel("Game OBB", "#38BDF8");
         tvObbStatus = makeBadge("Checking...", "#0C2D48", "#38BDF8");
+        btnImportObb = makeBadge("Import", "#1C2E4A", "#38BDF8");
+        LinearLayout.LayoutParams impLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        impLp.leftMargin = dp(8);
+        btnImportObb.setLayoutParams(impLp);
+        btnImportObb.setOnClickListener(v -> {
+            if (!isCopyingObb) {
+                pendingLaunchAfterSafObb = false;
+                showObbImportChooser();
+            }
+        });
         obbRow.addView(obbLabel, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         obbRow.addView(tvObbStatus);
+        obbRow.addView(btnImportObb);
         statusCard.addView(obbRow);
 
         statusCard.addView(makeDivider());
@@ -303,12 +321,22 @@ public class TrialMainActivity extends Activity {
     }
 
     private void refreshObbStatus() {
-        boolean hasPerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.R || Environment.isExternalStorageManager();
-        tvObbStatus.setText(hasPerm ? "Auto-Copy Ready" : "Permission Needed");
-        styleBadge(tvObbStatus, hasPerm ? "#143322" : "#2D2114", hasPerm ? "#30D158" : "#FBBF24");
+        boolean hasPerm = FileCopyTask.hasAllFilesPermission(this);
+        boolean obbReady = FileCopyTask.hasValidVirtualObb(TARGET_PKG);
+        if (!hasPerm) {
+            tvObbStatus.setText("Permission Needed");
+            styleBadge(tvObbStatus, "#2D2114", "#FBBF24");
+        } else if (obbReady) {
+            tvObbStatus.setText("OBB Ready");
+            styleBadge(tvObbStatus, "#143322", "#30D158");
+        } else {
+            tvObbStatus.setText("OBB Sync Needed");
+            styleBadge(tvObbStatus, "#2D2114", "#FBBF24");
+        }
     }
 
     private void onStartGameClicked() {
+        if (isCopyingObb) return;
         if (mRamSoUrl.isEmpty()) {
             Toast.makeText(this, "Please upload your .so first", Toast.LENGTH_SHORT).show();
             return;
@@ -324,30 +352,94 @@ public class TrialMainActivity extends Activity {
             return;
         }
 
-        progressBar.setVisibility(View.VISIBLE);
-        btnStartGame.setEnabled(false);
-        btnStartGame.setText("Preparing OBB...");
+        if (FileCopyTask.hasValidVirtualObb(TARGET_PKG)) {
+            launchPreparedGame();
+            return;
+        }
 
+        setObbLoadingUi(true, "Preparing OBB...", true, 0);
+        FileCopyTask task = new FileCopyTask(this);
+        task.installOrFixPkg(TARGET_PKG, (percent, copiedBytes, totalBytes, fileName) -> {
+            long copiedMb = copiedBytes / (1024L * 1024L);
+            long totalMb = Math.max(1L, totalBytes / (1024L * 1024L));
+            runOnUiThread(() -> setObbLoadingUi(
+                    true,
+                    "Syncing OBB (" + percent + "%) - " + copiedMb + "/" + totalMb + " MB",
+                    false,
+                    percent));
+        }, (success, message) -> {
+            runOnUiThread(() -> {
+                setObbLoadingUi(false, "Start Game", true, 0);
+                refreshObbStatus();
+                if (success && FileCopyTask.hasValidVirtualObb(TARGET_PKG)) {
+                    launchPreparedGame();
+                } else {
+                    pendingLaunchAfterSafObb = true;
+                    showObbImportChooser();
+                }
+            });
+        });
+    }
+
+    private void launchPreparedGame() {
+        setObbLoadingUi(true, "Launching Game...", true, 0);
         new Thread(() -> {
             try {
                 applyBoxPlugin(mRamSoUrl);
-                // Crash fix is automatic in the SDK; no offset button/state here.
-                FeaturesticStorageManager.copyOrSyncObbWithProgress(getApplicationContext(), TARGET_PKG, null);
                 runOnUiThread(() -> {
-                    progressBar.setVisibility(View.GONE);
-                    btnStartGame.setEnabled(true);
-                    btnStartGame.setText("Start Game");
+                    setObbLoadingUi(false, "Start Game", true, 0);
                     FeaturesticSdkHelper.launchVirtualGame(this, TARGET_PKG, null);
                 });
             } catch (Throwable t) {
                 runOnUiThread(() -> {
-                    progressBar.setVisibility(View.GONE);
-                    btnStartGame.setEnabled(true);
-                    btnStartGame.setText("Start Game");
+                    setObbLoadingUi(false, "Start Game", true, 0);
                     Toast.makeText(this, "Launch failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
                 });
             }
-        }).start();
+        }, "Featurestic-Trial-Launch").start();
+    }
+
+    private void setObbLoadingUi(boolean loading, String buttonText, boolean indeterminate, int progressPct) {
+        isCopyingObb = loading;
+        progressBar.setVisibility(loading ? View.VISIBLE : View.GONE);
+        progressBar.setIndeterminate(indeterminate);
+        if (!indeterminate) {
+            progressBar.setMax(100);
+            progressBar.setProgress(Math.max(0, Math.min(100, progressPct)));
+        }
+        btnStartGame.setEnabled(!loading);
+        btnStartGame.setText(buttonText);
+    }
+
+    private void showObbImportChooser() {
+        if (isFinishing()) return;
+        new AlertDialog.Builder(this)
+                .setTitle("BGMI OBB Access (Android 16)")
+                .setMessage("Android blocks direct access to Android/obb. Select Android/obb/"
+                        + TARGET_PKG + " folder OR pick the .obb file directly (e.g. from Android/obb or Download).")
+                .setPositiveButton("Select OBB Folder", (d, w) -> launchSafTreePicker())
+                .setNeutralButton("Select .obb File", (d, w) -> launchSafFilePicker())
+                .setNegativeButton("Cancel", (d, w) -> pendingLaunchAfterSafObb = false)
+                .show();
+    }
+
+    private void launchSafTreePicker() {
+        try {
+            Toast.makeText(this, "Tap 'Use this folder' inside Android/obb/" + TARGET_PKG, Toast.LENGTH_LONG).show();
+            startActivityForResult(FeaturesticSdkHelper.createObbSafPickerIntent(TARGET_PKG), REQ_SAF_OBB_TREE);
+        } catch (Throwable t) {
+            launchSafFilePicker();
+        }
+    }
+
+    private void launchSafFilePicker() {
+        try {
+            Toast.makeText(this, "Pick main.*.com.pubg.imobile.obb", Toast.LENGTH_LONG).show();
+            startActivityForResult(FeaturesticSdkHelper.createObbFilePickerIntent(), REQ_SAF_OBB_FILE);
+        } catch (Throwable t) {
+            pendingLaunchAfterSafObb = false;
+            Toast.makeText(this, "File picker unavailable", Toast.LENGTH_SHORT).show();
+        }
     }
 
     @Override
@@ -370,6 +462,48 @@ public class TrialMainActivity extends Activity {
                     runOnUiThread(() -> Toast.makeText(this, "Invalid .so: " + t.getMessage(), Toast.LENGTH_LONG).show());
                 }
             }).start();
+        } else if (requestCode == REQ_SAF_OBB_TREE || requestCode == REQ_SAF_OBB_FILE) {
+            if (resultCode != RESULT_OK || data == null || data.getData() == null) {
+                if (requestCode == REQ_SAF_OBB_TREE && pendingLaunchAfterSafObb) {
+                    Toast.makeText(this, "Folder blocked or canceled - pick the .obb file directly", Toast.LENGTH_LONG).show();
+                    launchSafFilePicker();
+                } else {
+                    pendingLaunchAfterSafObb = false;
+                }
+                refreshObbStatus();
+                return;
+            }
+            final Uri uri = data.getData();
+            final boolean autoLaunch = pendingLaunchAfterSafObb;
+            pendingLaunchAfterSafObb = false;
+            setObbLoadingUi(true, "Copying OBB (0%)...", false, 0);
+            new Thread(() -> {
+                boolean ok = FeaturesticSdkHelper.copyObbFromUri(TrialMainActivity.this, uri, TARGET_PKG,
+                        (percent, copiedBytes, totalBytes, fileName) -> {
+                            long copiedMb = copiedBytes / (1024L * 1024L);
+                            long totalMb = Math.max(1L, totalBytes / (1024L * 1024L));
+                            runOnUiThread(() -> setObbLoadingUi(
+                                    true,
+                                    "Copying OBB (" + percent + "%) - " + copiedMb + "/" + totalMb + " MB",
+                                    false,
+                                    percent));
+                        });
+                runOnUiThread(() -> {
+                    setObbLoadingUi(false, "Start Game", true, 0);
+                    refreshObbStatus();
+                    if (ok && FileCopyTask.hasValidVirtualObb(TARGET_PKG)) {
+                        Toast.makeText(TrialMainActivity.this, "OBB Copied Successfully!", Toast.LENGTH_SHORT).show();
+                        if (autoLaunch) {
+                            launchPreparedGame();
+                        }
+                    } else {
+                        Toast.makeText(TrialMainActivity.this,
+                                "No valid .obb found. Select Android/obb/" + TARGET_PKG + " or the .obb file.",
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            }, "Featurestic-Trial-SAFObb").start();
+            return;
         }
         refreshObbStatus();
     }

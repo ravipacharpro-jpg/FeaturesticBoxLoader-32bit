@@ -217,6 +217,10 @@ public class FileCopyTask {
         if (raw == null || raw.isEmpty()) {
             raw = sp.getString("tree_obb_root", null);
         }
+        if (raw == null || raw.isEmpty()) {
+            SharedPreferences setupSp = ctx.getSharedPreferences("featurestic_setup_state", Context.MODE_PRIVATE);
+            raw = setupSp.getString("saf_obb_uri_" + pkg, null);
+        }
         if (raw == null || raw.isEmpty()) return null;
         try {
             return Uri.parse(raw);
@@ -308,73 +312,62 @@ public class FileCopyTask {
 
     public void copyObbPkg(final String pkg, final ProgressCallback progressCallback, final ObbCallback callback) {
         File root = Environment.getExternalStorageDirectory();
-        File source = new File(root, "Android/obb/" + pkg);
         File destination = new File(root, "SdCard/Android/obb/" + pkg);
         if (!destination.exists()) {
+            //noinspection ResultOfMethodCallIgnored
             destination.mkdirs();
         }
-        File legacyDest = new File(root, "Sdcard/Android/obb/" + pkg);
-        // Migrate any file from legacy lowercase Sdcard into SdCard
-        if (legacyDest.isDirectory()) {
-            File[] legFiles = legacyDest.listFiles();
-            if (legFiles != null) {
-                for (File lf : legFiles) {
-                    if (lf != null && lf.isFile() && lf.length() >= MIN_VALID_OBB_BYTES) {
-                        File target = new File(destination, lf.getName());
-                        if (!target.exists() || target.length() != lf.length()) {
-                            lf.renameTo(target);
-                        }
-                    }
-                }
-            }
-        }
+        migrateLegacyLowercaseDir(pkg, destination);
+        cleanupTempFiles(destination);
 
-        File[] already = destination.listFiles((dir, name) ->
-                name != null && name.toLowerCase(Locale.US).endsWith(".obb"));
-
-        if (already != null && already.length > 0) {
-            boolean hasValid = false;
-            for (File f : already) {
-                if (f != null && f.isFile() && f.length() >= MIN_VALID_OBB_BYTES) {
-                    hasValid = true;
-                    break;
-                }
+        if (hasValidVirtualObb(pkg)) {
+            if (progressCallback != null) {
+                progressCallback.onProgress(100, 1L, 1L, "OBB already available");
             }
-            if (hasValid) {
-                if (progressCallback != null) {
-                    progressCallback.onProgress(100, 1L, 1L, "OBB already available");
-                }
-                postResult(callback, true, "OBB already available");
-                return;
-            }
+            postResult(callback, true, "OBB already available");
+            return;
         }
 
         final AtomicBoolean finished = new AtomicBoolean(false);
+        final AtomicLong lastActivityMs = new AtomicLong(System.currentTimeMillis());
         final Handler obbHandler = new Handler(Looper.getMainLooper());
-        obbHandler.postDelayed(() -> {
-            if (finished.compareAndSet(false, true)) {
-                postResult(callback, false, "OBB copy timed out");
+        final Runnable watchdog = new Runnable() {
+            @Override
+            public void run() {
+                if (finished.get()) return;
+                if (System.currentTimeMillis() - lastActivityMs.get() >= INACTIVITY_TIMEOUT_MS) {
+                    finish(finished, obbHandler, this, callback, false, "OBB copy timed out");
+                } else {
+                    obbHandler.postDelayed(this, 15_000L);
+                }
             }
-        }, 60000);
+        };
+        obbHandler.postDelayed(watchdog, 15_000L);
 
         new Thread(() -> {
             try {
-                File[] sourceFiles = source.listFiles((dir, name) ->
-                        name != null && name.toLowerCase(Locale.US).endsWith(".obb"));
+                List<File> sourceFiles = findSourceObbFiles(context, pkg);
 
-                if (sourceFiles == null || sourceFiles.length == 0) {
-                    List<File> probed = findSourceObbFiles(context, pkg);
-                    if (!probed.isEmpty()) {
-                        sourceFiles = probed.toArray(new File[0]);
+                if (sourceFiles.isEmpty()) {
+                    lastActivityMs.set(System.currentTimeMillis());
+                    if (copyFromSavedSafTree(context, pkg, destination, lastActivityMs, progressCallback)
+                            && hasValidVirtualObb(pkg)) {
+                        finish(finished, obbHandler, watchdog, callback, true, "OBB copied via SAF");
+                        return;
                     }
-                }
-
-                if (sourceFiles == null || sourceFiles.length == 0) {
-                    if (finished.compareAndSet(false, true)) {
-                        postResult(callback, false, "Source OBB not found");
+                    if (trySuCopyToVirtual(pkg, destination) && hasValidVirtualObb(pkg)) {
+                        finish(finished, obbHandler, watchdog, callback, true, "OBB copied successfully");
+                        return;
                     }
+                    finish(finished, obbHandler, watchdog, callback, false, "Source OBB not found");
                     return;
                 }
+
+                long totalBytes = 0L;
+                for (File src : sourceFiles) {
+                    totalBytes += Math.max(1L, src.length());
+                }
+                long baseCopied = 0L;
 
                 for (File src : sourceFiles) {
                     if (finished.get()) return;
@@ -382,12 +375,20 @@ public class FileCopyTask {
                     File dest = new File(destination, src.getName());
                     long size = src.length();
                     if (dest.isFile() && dest.length() == size && size >= MIN_VALID_OBB_BYTES) {
+                        baseCopied += size;
+                        lastActivityMs.set(System.currentTimeMillis());
                         continue;
+                    }
+
+                    File tmp = new File(destination, src.getName() + ".tmp");
+                    if (tmp.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        tmp.delete();
                     }
 
                     try (
                             FileChannel in = new FileInputStream(src).getChannel();
-                            FileChannel out = new FileOutputStream(dest).getChannel()
+                            FileChannel out = new FileOutputStream(tmp).getChannel()
                     ) {
                         long position = 0;
                         long lastUiMs = 0;
@@ -407,25 +408,43 @@ public class FileCopyTask {
                             }
 
                             position += transferred;
+                            lastActivityMs.set(System.currentTimeMillis());
                             long now = System.currentTimeMillis();
                             if (progressCallback != null && (now - lastUiMs >= 80 || position >= size)) {
                                 lastUiMs = now;
-                                int pct = (int) Math.min(100L, (position * 100L) / Math.max(1L, size));
-                                progressCallback.onProgress(pct, position, size, src.getName());
+                                long totalDone = baseCopied + position;
+                                int pct = (int) Math.min(100L, (totalDone * 100L) / Math.max(1L, totalBytes));
+                                progressCallback.onProgress(pct, totalDone, totalBytes, src.getName());
                             }
                         }
+                        out.flush();
                     }
 
+                    if (tmp.length() >= MIN_VALID_OBB_BYTES) {
+                        if (dest.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            dest.delete();
+                        }
+                        if (!tmp.renameTo(dest) && !dest.exists()) {
+                            finish(finished, obbHandler, watchdog, callback, false, "Failed to finalize OBB file");
+                            return;
+                        }
+                    } else {
+                        //noinspection ResultOfMethodCallIgnored
+                        tmp.delete();
+                        finish(finished, obbHandler, watchdog, callback, false, "Incomplete OBB copy");
+                        return;
+                    }
+                    baseCopied += size;
                 }
 
-                if (finished.compareAndSet(false, true)) {
-                    postResult(callback, true, "OBB copied successfully");
-                }
+                boolean ready = hasValidVirtualObb(pkg);
+                finish(finished, obbHandler, watchdog, callback, ready,
+                        ready ? "OBB copied successfully" : "OBB copy incomplete");
 
             } catch (Throwable e) {
-                if (finished.compareAndSet(false, true)) {
-                    postResult(callback, false, e.getMessage() == null ? "OBB copy failed" : e.getMessage());
-                }
+                finish(finished, obbHandler, watchdog, callback, false,
+                        e.getMessage() == null ? "OBB copy failed" : e.getMessage());
             }
         }, "Featurestic-ObbCopy").start();
     }
@@ -471,7 +490,7 @@ public class FileCopyTask {
                 name != null && name.toLowerCase(Locale.US).endsWith(".obb"));
         if (sourceFiles != null) {
             for (File f : sourceFiles) {
-                if (f != null && f.isFile() && f.length() >= MIN_VALID_OBB_BYTES) {
+                if (f != null && f.isFile() && f.length() >= MIN_VALID_OBB_BYTES && isReadableFile(f)) {
                     byName.put(f.getName(), f);
                 }
             }
@@ -495,7 +514,8 @@ public class FileCopyTask {
                                     && (name.contains(cleanPkg) || name.startsWith("main.") || name.startsWith("patch.")));
                     if (dlFiles != null) {
                         for (File f : dlFiles) {
-                            if (f != null && f.isFile() && f.length() >= MIN_VALID_OBB_BYTES) {
+                            if (f != null && f.isFile() && f.length() >= MIN_VALID_OBB_BYTES
+                                    && isReadableFile(f) && !byName.containsKey(f.getName())) {
                                 byName.put(f.getName(), f);
                             }
                         }
@@ -509,7 +529,7 @@ public class FileCopyTask {
                 PackageInfo pi = ctx.getPackageManager().getPackageInfo(cleanPkg, 0);
                 if (pi != null && pi.versionCode > 0) {
                     int vc = pi.versionCode;
-                    for (int delta = 10; delta >= -50; delta--) {
+                    for (int delta = 10; delta >= -80; delta--) {
                         int candidateVc = vc + delta;
                         if (candidateVc <= 0) continue;
                         addIfValid(source, "main." + candidateVc + "." + cleanPkg + ".obb", byName);
@@ -518,7 +538,7 @@ public class FileCopyTask {
                     for (int div : new int[]{10, 100}) {
                         int baseVc = vc / div;
                         if (baseVc > 1000) {
-                            for (int d = 5; d >= -25; d--) {
+                            for (int d = 5; d >= -40; d--) {
                                 addIfValid(source, "main." + (baseVc + d) + "." + cleanPkg + ".obb", byName);
                                 addIfValid(source, "patch." + (baseVc + d) + "." + cleanPkg + ".obb", byName);
                             }
@@ -530,11 +550,23 @@ public class FileCopyTask {
         }
 
         if (byName.isEmpty()) {
+            for (int vc = 24000; vc >= 14000; vc -= 5) {
+                addIfValid(source, "main." + vc + "." + cleanPkg + ".obb", byName);
+                if (!byName.isEmpty()) break;
+            }
+        }
+
+        if (byName.isEmpty()) {
+            discoverViaShell(source, byName);
+        }
+
+        if (byName.isEmpty()) {
             try {
                 List<File> sdkFound = FeaturesticStorageManager.discoverHostObbFiles(ctx, cleanPkg);
                 if (sdkFound != null) {
                     for (File f : sdkFound) {
-                        if (f != null && f.isFile() && f.length() >= MIN_VALID_OBB_BYTES && !byName.containsKey(f.getName())) {
+                        if (f != null && f.isFile() && f.length() >= MIN_VALID_OBB_BYTES
+                                && isReadableFile(f) && !byName.containsKey(f.getName())) {
                             byName.put(f.getName(), f);
                         }
                     }
@@ -549,16 +581,171 @@ public class FileCopyTask {
     private static void addIfValid(File dir, String name, Map<String, File> map) {
         if (map.containsKey(name)) return;
         File f = new File(dir, name);
-        if (f.isFile() && f.length() >= MIN_VALID_OBB_BYTES) {
+        if (f.isFile() && f.length() >= MIN_VALID_OBB_BYTES && isReadableFile(f)) {
             map.put(name, f);
+        }
+    }
+
+    private static boolean isReadableFile(File f) {
+        try (FileInputStream fis = new FileInputStream(f)) {
+            return fis.read() >= 0;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private static void discoverViaShell(File origDir, Map<String, File> byName) {
+        for (String sh : new String[]{"sh", "su"}) {
+            Process p = null;
+            try {
+                p = new ProcessBuilder(sh, "-c", "ls -1 \"" + origDir.getAbsolutePath() + "\"").start();
+                try (java.io.BufferedReader br = new java.io.BufferedReader(
+                        new java.io.InputStreamReader(p.getInputStream()))) {
+                    String line;
+                    while ((line = br.readLine()) != null) {
+                        String n = line.trim();
+                        if (n.toLowerCase(Locale.US).endsWith(".obb")) {
+                            addIfValid(origDir, n, byName);
+                        }
+                    }
+                }
+                p.waitFor();
+                if (!byName.isEmpty()) return;
+            } catch (Throwable ignored) {
+            } finally {
+                if (p != null) p.destroy();
+            }
+        }
+    }
+
+    private static boolean trySuCopyToVirtual(String pkg, File destDir) {
+        Process p = null;
+        try {
+            File hostDir = getHostObbDir(pkg);
+            String cmd = "for f in \"" + hostDir.getAbsolutePath() + "\"/*.obb; do "
+                    + "[ -f \"$f\" ] && cp -f \"$f\" \"" + destDir.getAbsolutePath() + "/\" && chmod 660 \""
+                    + destDir.getAbsolutePath() + "/$(basename \"$f\")\"; done";
+            p = new ProcessBuilder("su", "-c", cmd).start();
+            return p.waitFor() == 0;
+        } catch (Throwable ignored) {
+            return false;
+        } finally {
+            if (p != null) p.destroy();
+        }
+    }
+
+    public static boolean copyFromUri(Context ctx, Uri uri, String pkg, ProgressCallback progressCallback) {
+        if (ctx == null || uri == null || pkg == null || pkg.trim().isEmpty()) return false;
+        String cleanPkg = pkg.trim();
+        File destination = getExternalObbDir(cleanPkg);
+        if (!destination.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            destination.mkdirs();
+        }
+        cleanupTempFiles(destination);
+        try {
+            try {
+                ctx.getContentResolver().takePersistableUriPermission(
+                        uri, Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            } catch (Throwable ignored) {
+            }
+            if (DocumentsContract.isTreeUri(uri)) {
+                saveSafTreeUri(ctx, cleanPkg, uri);
+                if (copyFromSafTreeUri(ctx, uri, cleanPkg, destination, new AtomicLong(System.currentTimeMillis()), progressCallback)) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return copyFromSafFileUri(ctx, uri, cleanPkg, destination, progressCallback);
+    }
+
+    public static boolean copyFromSafFileUri(Context ctx, Uri fileUri, String pkg, File destination,
+                                             ProgressCallback progressCallback) {
+        if (ctx == null || fileUri == null || pkg == null) return false;
+        try {
+            String name = null;
+            long total = 0L;
+            try (Cursor c = ctx.getContentResolver().query(fileUri, null, null, null, null)) {
+                if (c != null && c.moveToFirst()) {
+                    int nameIdx = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
+                    if (nameIdx >= 0) name = c.getString(nameIdx);
+                    int sizeIdx = c.getColumnIndex(android.provider.OpenableColumns.SIZE);
+                    if (sizeIdx >= 0) total = c.getLong(sizeIdx);
+                }
+            }
+            if (name == null || !name.toLowerCase(Locale.US).endsWith(".obb")) {
+                return false;
+            }
+            if (!destination.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                destination.mkdirs();
+            }
+            File dest = new File(destination, name);
+            if (dest.isFile() && total > 0 && dest.length() == total && dest.length() >= MIN_VALID_OBB_BYTES) {
+                if (progressCallback != null) {
+                    progressCallback.onProgress(100, total, total, name);
+                }
+                return true;
+            }
+            File tmp = new File(destination, name + ".tmp");
+            if (tmp.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+            byte[] buf = new byte[524288];
+            long copied = 0L;
+            long lastUi = 0L;
+            try (InputStream in = ctx.getContentResolver().openInputStream(fileUri);
+                 FileOutputStream out = new FileOutputStream(tmp)) {
+                if (in == null) return false;
+                int read;
+                while ((read = in.read(buf)) != -1) {
+                    out.write(buf, 0, read);
+                    copied += read;
+                    long now = System.currentTimeMillis();
+                    if (progressCallback != null && total > 0 && (now - lastUi >= 80L || copied >= total)) {
+                        lastUi = now;
+                        int pct = (int) Math.min(100L, (copied * 100L) / Math.max(1L, total));
+                        progressCallback.onProgress(pct, copied, total, name);
+                    }
+                }
+                out.flush();
+            }
+            if (tmp.length() >= MIN_VALID_OBB_BYTES) {
+                if (dest.exists()) {
+                    //noinspection ResultOfMethodCallIgnored
+                    dest.delete();
+                }
+                if (!tmp.renameTo(dest) && !dest.exists()) return false;
+                if (progressCallback != null) {
+                    progressCallback.onProgress(100, dest.length(), Math.max(dest.length(), total), name);
+                }
+                return true;
+            } else {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+                return false;
+            }
+        } catch (Throwable ignored) {
+            return false;
         }
     }
 
     private static boolean copyFromSavedSafTree(Context ctx, String pkg, File destination,
                                                 AtomicLong lastActivityMs, ProgressCallback progressCallback) {
         Uri treeUri = getSavedSafTreeUri(ctx, pkg);
-        if (treeUri == null) return false;
+        return copyFromSafTreeUri(ctx, treeUri, pkg, destination, lastActivityMs, progressCallback);
+    }
+
+    public static boolean copyFromSafTreeUri(Context ctx, Uri treeUri, String pkg, File destination,
+                                               AtomicLong lastActivityMs, ProgressCallback progressCallback) {
+        if (ctx == null || treeUri == null || pkg == null) return false;
         try {
+            if (!destination.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                destination.mkdirs();
+            }
             String treeDocId = DocumentsContract.getTreeDocumentId(treeUri);
             Uri childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId);
             List<String[]> obbDocs = new ArrayList<>(); // {docId, name, sizeStr}
