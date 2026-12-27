@@ -246,6 +246,13 @@ static bool isJavaManagedThread(const char *tname) {
             || strstr(tname, "OkHttp") != nullptr
             || strstr(tname, "Measurement") != nullptr
             || strstr(tname, "Firebase") != nullptr
+            || strstr(tname, "Messenger") != nullptr
+            || strstr(tname, "WM.task") != nullptr
+            || strstr(tname, "Scion") != nullptr
+            || strstr(tname, "CachedPool") != nullptr
+            || strstr(tname, "Google") != nullptr
+            || strstr(tname, "Gms") != nullptr
+            || strstr(tname, "Play") != nullptr
             || strstr(tname, "queued-work") != nullptr;
 }
 
@@ -402,6 +409,7 @@ static inline uintptr_t untagPtr(const void *p) {
 static uintptr_t sJe32ChunkMask = 0x7FFFFU; // 512KB (lg_chunk=19) on 32-bit Bionic jemalloc
 static size_t sJe32ChunkNpages = 128U;
 static size_t sJe32MapBias = 2U;
+static size_t sJe32MapMiscOffset = 0U;
 static std::atomic<bool> sJe32Calibrated{false};
 
 static void ensureJemalloc32Calibrated() {
@@ -413,6 +421,7 @@ static void ensureJemalloc32Calibrated() {
     uintptr_t mask = 0x7FFFFU;
     size_t npages = 128U;
     size_t bias = 2U;
+    size_t miscOffset = 0U;
     bool gotMask = false;
     bool gotBias = false;
 
@@ -439,6 +448,13 @@ static void ensureJemalloc32Calibrated() {
             if (b >= 1U && b < npages) {
                 bias = b;
                 gotBias = true;
+            }
+        }
+        void *symMisc = xdl_dsym(libc, "je_map_misc_offset", nullptr);
+        if (symMisc != nullptr) {
+            size_t mo = *reinterpret_cast<const size_t *>(symMisc);
+            if (mo >= 0x40U && mo < (npages << 12)) {
+                miscOffset = mo;
             }
         }
         xdl_close(libc);
@@ -478,9 +494,10 @@ static void ensureJemalloc32Calibrated() {
     sJe32ChunkMask = mask;
     sJe32ChunkNpages = npages;
     sJe32MapBias = bias;
+    sJe32MapMiscOffset = miscOffset;
     sJe32Calibrated.store(true, std::memory_order_release);
-    ALOGI("HeapGuard32: Calibrated jemalloc chunkMask=0x%zX npages=%zu mapBias=%zu (symBias=%d)",
-          static_cast<size_t>(sJe32ChunkMask), sJe32ChunkNpages, sJe32MapBias, gotBias ? 1 : 0);
+    ALOGI("HeapGuard32: Calibrated jemalloc chunkMask=0x%zX npages=%zu mapBias=%zu miscOff=0x%zX (symBias=%d)",
+          static_cast<size_t>(sJe32ChunkMask), sJe32ChunkNpages, sJe32MapBias, sJe32MapMiscOffset, gotBias ? 1 : 0);
 }
 #endif
 
@@ -628,6 +645,52 @@ static void safe_free(void *ptr) {
                           static_cast<int>(gettid()), cnt);
                 }
                 return;
+            }
+        } else {
+            size_t runOffsetPages = static_cast<size_t>(mapbits >> 13);
+            if (pageind < sJe32MapBias + runOffsetPages) {
+                int cnt = ++sSuppressedFreeCount;
+                if (cnt <= 32) {
+                    ALOGW("HeapGuard32: SUPPRESSED corrupt small-run offset free(%p, chunk=%p, pageind=%zu, mapbits=0x%x) [tid=%d, count=%d]",
+                          ptr, reinterpret_cast<void *>(chunk), pageind, mapbits,
+                          static_cast<int>(gettid()), cnt);
+                }
+                return;
+            }
+            size_t runInd = pageind - runOffsetPages;
+            if (runInd >= sJe32ChunkNpages) {
+                int cnt = ++sSuppressedFreeCount;
+                if (cnt <= 32) {
+                    ALOGW("HeapGuard32: SUPPRESSED out-of-range small-run free(%p, chunk=%p, runInd=%zu) [tid=%d, count=%d]",
+                          ptr, reinterpret_cast<void *>(chunk), runInd, static_cast<int>(gettid()), cnt);
+                }
+                return;
+            }
+            uintptr_t runMapSlot = chunk + 0x3cU + (runInd - sJe32MapBias) * 4U;
+            uint32_t runMapbits = *reinterpret_cast<const volatile uint32_t *>(runMapSlot);
+            if ((runMapbits & 0x3U) != 0x1U) {
+                int cnt = ++sSuppressedFreeCount;
+                if (cnt <= 32) {
+                    ALOGW("HeapGuard32: SUPPRESSED corrupt small-run head free(%p, chunk=%p, runInd=%zu, runMap=0x%x) [tid=%d, count=%d]",
+                          ptr, reinterpret_cast<void *>(chunk), runInd, runMapbits, static_cast<int>(gettid()), cnt);
+                }
+                return;
+            }
+            if (sJe32MapMiscOffset != 0) {
+                uintptr_t miscAddr = chunk + sJe32MapMiscOffset + (runInd - sJe32MapBias) * 0x58U;
+                if (!isPageMappedSafe(miscAddr + 0xCU)) {
+                    return;
+                }
+                uint32_t binind = *reinterpret_cast<const volatile uint32_t *>(miscAddr + 0xCU);
+                if (binind >= 64U || !isPageMappedSafe(arenaPtr + 0x4d8U + binind * 0x68U)) {
+                    int cnt = ++sSuppressedFreeCount;
+                    if (cnt <= 32) {
+                        ALOGW("HeapGuard32: SUPPRESSED corrupt small-run binind(%u) free(%p, chunk=%p, arena=%p) [tid=%d, count=%d]",
+                              binind, ptr, reinterpret_cast<void *>(chunk), reinterpret_cast<void *>(arenaPtr),
+                              static_cast<int>(gettid()), cnt);
+                    }
+                    return;
+                }
             }
         }
     }
@@ -2289,7 +2352,7 @@ static void passiveNativeCrashDiagnosticsHandler(int sig, siginfo_t *info, void 
         }
         ALOGW("FEATURESTIC GUARD: Suppressed software kill signal %d (code=%d, sender_pid=%d) on tid=%d (%s)",
               sig, siCode, info->si_pid, static_cast<int>(gettid()), tname[0] ? tname : "?");
-        if (sig == SIGABRT && gettid() != getpid() && !isArtInternalDaemonThread(tname) && !isJavaManagedThread(tname)) {
+        if (sig == SIGABRT && gettid() != getpid() && !isArtInternalDaemonThread(tname) && !isJavaManagedThread(tname) && !isArtOrManagedCode(pcAddr, fAddr, 0)) {
             ALOGW("FEATURESTIC GUARD: Cleanly terminating aborted worker thread tid=%d (%s)",
                   static_cast<int>(gettid()), tname[0] ? tname : "?");
             terminateCallingThreadCleanly(0);
@@ -2322,7 +2385,7 @@ static void passiveNativeCrashDiagnosticsHandler(int sig, siginfo_t *info, void 
     // Anti-cheat intentionally dereferences misaligned or unmapped memory to raise SIGBUS.
     // Never allow SIGBUS to terminate the process!
     if (sig == SIGBUS) {
-        if (!isArtInternalDaemonThread(tname) && gettid() != getpid()) {
+        if (!isArtInternalDaemonThread(tname) && !isJavaManagedThread(tname) && !isArtOrManagedCode(pcAddr, fAddr, 0) && gettid() != getpid()) {
             ALOGW("FEATURESTIC RESCUE: Safely terminating rogue worker thread tid=%d (%s) on signal %d cleanly",
                   static_cast<int>(gettid()), tname[0] ? tname : "?", sig);
             terminateCallingThreadCleanly(0);
@@ -2631,7 +2694,7 @@ static void passiveNativeCrashDiagnosticsHandler(int sig, siginfo_t *info, void 
     }
 #endif
 
-    if (gettid() != getpid() && !isCriticalGameOrMainThread() && !isGraphicsOrRenderThread(tname) && !isArtInternalDaemonThread(tname) && !isJavaManagedThread(tname)) {
+    if (gettid() != getpid() && !isCriticalGameOrMainThread() && !isGraphicsOrRenderThread(tname) && !isArtInternalDaemonThread(tname) && !isJavaManagedThread(tname) && !isArtOrManagedCode(pcAddr, fAddr, 0)) {
         ALOGW("FEATURESTIC RESCUE: Safely terminating rogue worker thread tid=%d (%s) on signal %d cleanly",
               static_cast<int>(gettid()), tname[0] ? tname : "?", sig);
         terminateCallingThreadCleanly(0);
