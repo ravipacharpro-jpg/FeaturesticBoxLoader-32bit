@@ -494,8 +494,15 @@ public class BActivityThread extends IBActivityThread.Stub {
             File pkgAbiDir = new File(pkgPluginDir, abiSubDir);
             File hostPluginDir = new File(FeaturesticBoxCore.getContext().getNoBackupFilesDir(), "native");
             File hostAbiDir = new File(hostPluginDir, abiSubDir);
-            DexFileCompat.addNativeLibraryDirectories(
-                    guestClassLoader, resolvedLibDir, pkgAbiDir, pkgPluginDir, hostAbiDir, hostPluginDir);
+            // Never expose duplicate game .so directories alongside resolvedLibDir,
+            // otherwise Android's linker loads two instances of libanogs.so/libCrashKit.so.
+            if (hasExtractedSoFiles(resolvedLibDir)) {
+                DexFileCompat.addNativeLibraryDirectories(
+                        guestClassLoader, resolvedLibDir, hostAbiDir, hostPluginDir);
+            } else {
+                DexFileCompat.addNativeLibraryDirectories(
+                        guestClassLoader, resolvedLibDir, pkgAbiDir, pkgPluginDir, hostAbiDir, hostPluginDir);
+            }
             ensureApacheHttpLegacyLoaded(guestClassLoader);
         } catch (Throwable ignored) {
         }
@@ -976,9 +983,39 @@ public class BActivityThread extends IBActivityThread.Stub {
         try {
             String abiSubDir = FeaturesticBoxCore.is64Bit() ? "arm64-v8a" : "armeabi-v7a";
             File destDir = new File(new File(ctx.getNoBackupFilesDir(), "native"), abiSubDir);
+            File primaryLibDir = (appInfo.nativeLibraryDir != null && !appInfo.nativeLibraryDir.isEmpty())
+                    ? new File(appInfo.nativeLibraryDir) : null;
+            if (primaryLibDir != null && !primaryLibDir.equals(destDir) && hasExtractedSoFiles(primaryLibDir)) {
+                cleanupDuplicateSoFiles(destDir);
+                return;
+            }
             ensureApkNativeLibsExtracted(appInfo, destDir);
         } catch (Throwable ignored) {
             // Native extraction is best-effort; never crash the game because of it.
+        }
+    }
+
+    private static boolean hasExtractedSoFiles(File dir) {
+        if (dir == null || !dir.isDirectory()) return false;
+        File[] files = dir.listFiles();
+        if (files == null) return false;
+        for (File f : files) {
+            if (f != null && f.isFile() && f.getName().endsWith(".so") && f.length() > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static void cleanupDuplicateSoFiles(File dir) {
+        if (dir == null || !dir.isDirectory()) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (f != null && f.isFile() && f.getName().endsWith(".so")) {
+                f.setWritable(true, true);
+                f.delete();
+            }
         }
     }
 

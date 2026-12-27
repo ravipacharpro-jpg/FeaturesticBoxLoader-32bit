@@ -565,12 +565,7 @@ static void safe_free(void *ptr) {
     }
 #else
     uintptr_t uptr = reinterpret_cast<uintptr_t>(ptr);
-    if (uptr < 0x10000U || !isPageMappedSafe(uptr)) {
-        int cnt = ++sSuppressedFreeCount;
-        if (cnt <= 32) {
-            ALOGW("HeapGuard32: SUPPRESSED unmapped free(%p) [tid=%d, count=%d]",
-                  ptr, static_cast<int>(gettid()), cnt);
-        }
+    if (uptr < 0x10000U) {
         return;
     }
     ensureJemalloc32Calibrated();
@@ -584,6 +579,14 @@ static void safe_free(void *ptr) {
         }
         return;
     }
+    if (pageind == 0 && uptr != chunk) {
+        int cnt = ++sSuppressedFreeCount;
+        if (cnt <= 32) {
+            ALOGW("HeapGuard32: SUPPRESSED chunk-header interior free(%p, chunk=%p) [tid=%d, count=%d]",
+                  ptr, reinterpret_cast<void *>(chunk), static_cast<int>(gettid()), cnt);
+        }
+        return;
+    }
     if (pageind > 0 && pageind < sJe32MapBias) {
         int cnt = ++sSuppressedFreeCount;
         if (cnt <= 32) {
@@ -593,10 +596,17 @@ static void safe_free(void *ptr) {
         return;
     }
     if (pageind >= sJe32MapBias && pageind < sJe32ChunkNpages) {
-        uintptr_t mapSlot = chunk + 0x3cU + (pageind - sJe32MapBias) * 4U;
-        if (!isPageMappedSafe(mapSlot)) {
+        uintptr_t arenaPtr = *reinterpret_cast<const volatile uintptr_t *>(chunk);
+        if (arenaPtr < 0x10000U || (arenaPtr & 0x3U) != 0 || !isPageMappedSafe(arenaPtr)) {
+            int cnt = ++sSuppressedFreeCount;
+            if (cnt <= 32) {
+                ALOGW("HeapGuard32: SUPPRESSED non-arena chunk free(%p, chunk=%p, arena=%p) [tid=%d, count=%d]",
+                      ptr, reinterpret_cast<void *>(chunk), reinterpret_cast<void *>(arenaPtr),
+                      static_cast<int>(gettid()), cnt);
+            }
             return;
         }
+        uintptr_t mapSlot = chunk + 0x3cU + (pageind - sJe32MapBias) * 4U;
         uint32_t mapbits = *reinterpret_cast<const volatile uint32_t *>(mapSlot);
         if ((mapbits & 0x1U) == 0) {
             int cnt = ++sSuppressedFreeCount;
@@ -606,6 +616,19 @@ static void safe_free(void *ptr) {
                       static_cast<int>(gettid()), cnt);
             }
             return;
+        }
+        if ((mapbits & 0x2U) != 0) {
+            size_t runSize = static_cast<size_t>((mapbits >> 1) & 0x7FFFF000U);
+            size_t runPages = runSize >> 12;
+            if ((uptr & 0xFFFU) != 0 || runPages == 0 || pageind + runPages > sJe32ChunkNpages) {
+                int cnt = ++sSuppressedFreeCount;
+                if (cnt <= 32) {
+                    ALOGW("HeapGuard32: SUPPRESSED corrupt large-run free(%p, chunk=%p, pageind=%zu, mapbits=0x%x) [tid=%d, count=%d]",
+                          ptr, reinterpret_cast<void *>(chunk), pageind, mapbits,
+                          static_cast<int>(gettid()), cnt);
+                }
+                return;
+            }
         }
     }
 #endif
@@ -1504,6 +1527,21 @@ static void recordNativeCrashOffsetLog(int sig, int siCode, uintptr_t faultAddr,
 
 static void passiveNativeCrashDiagnosticsHandler(int sig, siginfo_t *info, void *ucontext);
 
+#if defined(__arm__)
+static inline void advanceArm32FaultPc(void *ucontext) {
+    if (ucontext == nullptr) return;
+    auto *uc = reinterpret_cast<ucontext_t *>(ucontext);
+    uintptr_t pc = static_cast<uintptr_t>(uc->uc_mcontext.arm_pc);
+    uintptr_t step = 4;
+    if ((uc->uc_mcontext.arm_cpsr & 0x20UL) != 0 && pc >= 0x10000U && isPageMappedSafe(pc)) {
+        uint16_t hw = *reinterpret_cast<const uint16_t *>(pc);
+        bool isThumb32 = ((hw & 0xE000U) == 0xE000U) && ((hw & 0x1800U) != 0U);
+        step = isThumb32 ? 4 : 2;
+    }
+    uc->uc_mcontext.arm_pc = pc + step;
+}
+#endif
+
 static void chainPreviousSignal(int sig, siginfo_t *info, void *ucontext) {
     if (sig == SIGQUIT) return; // Suppress SIGQUIT unconditionally
     struct sigaction *prev = (sig == SIGSEGV) ? &sOldSigsegvAction
@@ -1546,6 +1584,11 @@ static void chainPreviousSignal(int sig, siginfo_t *info, void *ucontext) {
     if (ucontext != nullptr && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL)) {
         auto *uc = reinterpret_cast<ucontext_t *>(ucontext);
         uc->uc_mcontext.pc += 4;
+        return;
+    }
+#elif defined(__arm__)
+    if (ucontext != nullptr && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL)) {
+        advanceArm32FaultPc(ucontext);
         return;
     }
 #endif
@@ -2122,6 +2165,10 @@ static void passiveNativeCrashDiagnosticsHandler(int sig, siginfo_t *info, void 
     if (ucontext != nullptr) {
         pcAddr = static_cast<uintptr_t>(reinterpret_cast<ucontext_t *>(ucontext)->uc_mcontext.pc);
     }
+#elif defined(__arm__)
+    if (ucontext != nullptr) {
+        pcAddr = static_cast<uintptr_t>(reinterpret_cast<ucontext_t *>(ucontext)->uc_mcontext.arm_pc);
+    }
 #endif
 
     char tname[32] = {0};
@@ -2136,6 +2183,10 @@ static void passiveNativeCrashDiagnosticsHandler(int sig, siginfo_t *info, void 
         if (ucontext != nullptr && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL)) {
             reinterpret_cast<ucontext_t *>(ucontext)->uc_mcontext.pc += 4;
         }
+#elif defined(__arm__)
+        if (ucontext != nullptr && (sig == SIGSEGV || sig == SIGBUS || sig == SIGILL)) {
+            advanceArm32FaultPc(ucontext);
+        }
 #endif
         return;
     }
@@ -2149,12 +2200,25 @@ static void passiveNativeCrashDiagnosticsHandler(int sig, siginfo_t *info, void 
 
     // 1. Suppress all userspace software kills (tgkill / kill / tkill)
     if (info != nullptr && info->si_code <= 0) {
+        if (sig == SIGABRT) {
+            static std::atomic<int> sAbrtDiagCount{0};
+            if (sAbrtDiagCount.fetch_add(1, std::memory_order_relaxed) < 4) {
+                recordNativeCrashOffsetLog(sig, siCode, fAddr, ucontext);
+            }
+        }
         ALOGW("FEATURESTIC GUARD: Suppressed software kill signal %d (code=%d, sender_pid=%d) on tid=%d (%s)",
               sig, siCode, info->si_pid, static_cast<int>(gettid()), tname[0] ? tname : "?");
         if (sig == SIGABRT && gettid() != getpid() && !isArtInternalDaemonThread(tname) && !isJavaManagedThread(tname)) {
             ALOGW("FEATURESTIC GUARD: Cleanly terminating aborted worker thread tid=%d (%s)",
                   static_cast<int>(gettid()), tname[0] ? tname : "?");
             terminateCallingThreadCleanly(0);
+        } else if (sig == SIGABRT) {
+            static __thread int tSameThreadAbrt = 0;
+            if (++tSameThreadAbrt >= 3) {
+                // Break infinite abort() loops (e.g. -fstack-protector __stack_chk_fail) cleanly
+                chainPreviousSignal(sig, info, ucontext);
+                _exit(134);
+            }
         }
         return;
     }
@@ -2206,6 +2270,16 @@ static void passiveNativeCrashDiagnosticsHandler(int sig, siginfo_t *info, void 
                 return;
             }
             uc->uc_mcontext.pc += 4;
+            return;
+        }
+#elif defined(__arm__)
+        if (ucontext != nullptr) {
+            auto *uc = reinterpret_cast<ucontext_t *>(ucontext);
+            uintptr_t currentPc = static_cast<uintptr_t>(uc->uc_mcontext.arm_pc);
+            ALOGW("FEATURESTIC RESCUE: Rescuing SIGBUS on 32-bit critical/main thread PC %p (faultAddr=%p) tid=%d (%s)",
+                  reinterpret_cast<void *>(currentPc), reinterpret_cast<void *>(fAddr),
+                  static_cast<int>(gettid()), tname[0] ? tname : "?");
+            advanceArm32FaultPc(ucontext);
             return;
         }
 #endif
